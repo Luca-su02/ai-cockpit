@@ -265,6 +265,8 @@ final class TelemetryCollector {
             var lastMs = mtime
             var lastAction = "就绪"
             var explicit: String? = nil
+            var pendingWait = false
+            var agyDone = false
             var sessTok = 0
             var fIn = 0, fCache = 0, fOut = 0, fTot = 0, fWeek = 0
             var fFeed: [[String: Any]] = []
@@ -287,38 +289,64 @@ final class TelemetryCollector {
                 }
 
                 let type = e["type"] as? String ?? ""
+                let stUpper = (e["status"] as? String ?? "").uppercased()
                 if type == "USER_INPUT" {
+                    pendingWait = false
+                    agyDone = false
                     let c = cleanText(e["content"] as? String, maxLen: 36)
                     if !c.isEmpty { title = c }
                 } else if type == "PLANNER_RESPONSE" {
+                    let tcs = e["tool_calls"] as? [[String: Any]] ?? []
+                    let hasAsk = tcs.contains {
+                        let n = ($0["name"] as? String ?? "").lowercased()
+                        return n.contains("ask_question") || n.contains("request_feedback")
+                    }
+                    if hasAsk {
+                        pendingWait = true
+                        agyDone = false
+                        lastAction = "⚠️ 等待你的选择/确认"
+                    } else if !tcs.isEmpty {
+                        pendingWait = false
+                        agyDone = false
+                    } else if stUpper == "DONE" {
+                        pendingWait = false
+                        agyDone = true
+                    }
                     let resp = cleanText((e["response"] as? String) ?? (e["content"] as? String) ?? (e["thinking"] as? String), maxLen: 96)
                     if !resp.isEmpty {
-                        lastAction = resp
+                        if !pendingWait { lastAction = resp }
                         fFeed.append(["ts": ts, "engine": "antigravity", "kind": e["response"] != nil ? "reply" : "think", "text": resp])
                     }
-                    if (e["status"] as? String) == "RUNNING" { explicit = "working" }
-                } else if type == "RUN_COMMAND" || type == "COMMAND_STATUS" {
-                    let txt = cleanText((e["command"] as? String) ?? (e["content"] as? String), maxLen: 90)
-                    if !txt.isEmpty {
-                        lastAction = "⌘ \(txt)"
-                        fFeed.append(["ts": ts, "engine": "antigravity", "kind": "tool", "text": lastAction])
+                } else if type == "GENERIC" {
+                    if stUpper == "DONE" { pendingWait = false }
+                    else if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
+                        pendingWait = true
+                        lastAction = "⚠️ 等待你的确认"
                     }
-                } else if type.contains("ASK") {
-                    explicit = "waiting"
-                    lastAction = "等待你的选择/确认"
+                } else if type == "RUN_COMMAND" || type == "COMMAND_STATUS" {
+                    agyDone = false
+                    if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
+                        pendingWait = true
+                        lastAction = "⚠️ 等待你批准终端命令"
+                    } else {
+                        pendingWait = false
+                        let txt = cleanText((e["command"] as? String) ?? (e["content"] as? String), maxLen: 90)
+                        if !txt.isEmpty {
+                            lastAction = "⌘ \(txt)"
+                            fFeed.append(["ts": ts, "engine": "antigravity", "kind": "tool", "text": lastAction])
+                        }
+                    }
+                } else if type.uppercased().contains("ASK") {
+                    pendingWait = (stUpper != "DONE")
+                    if pendingWait { lastAction = "⚠️ 等待你的选择/确认" }
                 }
             }
-            if let last = entries.last {
-                let lStatus = (last["status"] as? String ?? "").uppercased()
-                let lType = (last["type"] as? String ?? "").uppercased()
-                if lStatus == "WAITING" || lStatus == "PENDING_APPROVAL" || (lType.contains("ASK") && lStatus != "DONE") {
-                    explicit = "waiting"
-                    lastAction = "⚠️ 等待你的确认或选择"
-                } else if lStatus == "RUNNING" {
-                    explicit = "working"
-                } else if lStatus == "DONE" && explicit == "waiting" {
-                    explicit = nil
-                }
+            if pendingWait {
+                explicit = "waiting"
+            } else if agyDone {
+                explicit = "done"
+            } else if let last = entries.last, (last["status"] as? String ?? "").uppercased() == "RUNNING" {
+                explicit = "working"
             }
 
             let trimmedFeed = Array(fFeed.suffix(8))
@@ -568,6 +596,9 @@ final class TelemetryCollector {
             var sessTok = 0
             var fIn = 0, fCache = 0, fOut = 0, fTot = 0, fWeek = 0
             var fFeed: [[String: Any]] = []
+            var pendingWait = false
+            var pendingTool = false
+            var claudeDone = false
 
             for e in entries {
                 let ts = parseTsMs(e["timestamp"], fallback: f.mtimeMs)
@@ -575,6 +606,9 @@ final class TelemetryCollector {
                 let type = e["type"] as? String ?? ""
 
                 if type == "user", let msg = e["message"] as? [String: Any] {
+                    pendingWait = false
+                    pendingTool = false
+                    claudeDone = false
                     var raw = ""
                     if let s = msg["content"] as? String { raw = s }
                     else if let arr = msg["content"] as? [[String: Any]] {
@@ -583,6 +617,9 @@ final class TelemetryCollector {
                     let c = cleanText(raw, maxLen: 36)
                     if !c.isEmpty { title = c }
                 } else if type == "last-prompt", let lp = e["lastPrompt"] as? String {
+                    pendingWait = false
+                    pendingTool = false
+                    claudeDone = true
                     let c = cleanText(lp, maxLen: 36)
                     if !c.isEmpty { title = c }
                 } else if type == "assistant", let m = e["message"] as? [String: Any] {
@@ -596,46 +633,44 @@ final class TelemetryCollector {
                         if isThisWeek(ts) { fWeek += inp + out }
                         if nowMs - ts < 60_000 { recent.append(inp + out) }
                     }
-                    if let blocks = m["content"] as? [[String: Any]] {
-                        for b in blocks {
-                            let bt = b["type"] as? String ?? ""
-                            if bt == "tool_use" {
-                                lastAction = formatTool(b["name"] as? String ?? "tool", b["input"])
-                                fFeed.append(["ts": ts, "engine": "claude", "kind": "tool", "text": lastAction])
-                            } else if bt == "text", let txt = b["text"] as? String {
-                                let c = cleanText(txt, maxLen: 96)
-                                if !c.isEmpty {
-                                    lastAction = c
-                                    fFeed.append(["ts": ts, "engine": "claude", "kind": "reply", "text": c])
-                                }
+                    let sr = m["stop_reason"] as? String ?? ""
+                    let blocks = m["content"] as? [[String: Any]] ?? []
+                    var hasTool = false, hasAsk = false
+                    for b in blocks {
+                        let bt = b["type"] as? String ?? ""
+                        if bt == "tool_use" {
+                            hasTool = true
+                            let nm = (b["name"] as? String ?? "").lowercased()
+                            if nm.contains("ask") || nm.contains("question") { hasAsk = true }
+                            lastAction = formatTool(b["name"] as? String ?? "tool", b["input"])
+                            fFeed.append(["ts": ts, "engine": "claude", "kind": "tool", "text": lastAction])
+                        } else if bt == "text", let txt = b["text"] as? String {
+                            let c = cleanText(txt, maxLen: 96)
+                            if !c.isEmpty {
+                                lastAction = c
+                                fFeed.append(["ts": ts, "engine": "claude", "kind": "reply", "text": c])
                             }
                         }
+                    }
+                    if hasAsk {
+                        pendingWait = true; pendingTool = true; claudeDone = false
+                        lastAction = "⚠️ 等待你的回答"
+                    } else if hasTool {
+                        pendingWait = false; pendingTool = true; claudeDone = false
+                    } else if sr == "end_turn" || !blocks.isEmpty {
+                        pendingWait = false; pendingTool = false; claudeDone = true
                     }
                 }
             }
 
             var claudeExplicit: String? = nil
-            if let last = entries.last {
-                let lt = last["type"] as? String ?? ""
-                if lt == "last-prompt" { claudeExplicit = "done" }
-                else if lt == "assistant", let m = last["message"] as? [String: Any] {
-                    let sr = m["stop_reason"] as? String ?? ""
-                    let blocks = m["content"] as? [[String: Any]] ?? []
-                    let toolBlocks = blocks.filter { ($0["type"] as? String) == "tool_use" }
-                    let hasAsk = toolBlocks.contains {
-                        let n = ($0["name"] as? String ?? "").lowercased()
-                        return n.contains("ask") || n.contains("question")
-                    }
-                    if hasAsk {
-                        claudeExplicit = "waiting"
-                        lastAction = "⚠️ 等待你的回答"
-                    } else if !toolBlocks.isEmpty && (nowMs - lastMs) > 10_000 && (nowMs - lastMs) < 300_000 {
-                        claudeExplicit = "waiting"
-                        lastAction = "⚠️ 等待你批准工具执行"
-                    } else if sr == "end_turn" || (toolBlocks.isEmpty && !blocks.isEmpty) {
-                        claudeExplicit = "done"
-                    }
-                }
+            if pendingWait {
+                claudeExplicit = "waiting"
+            } else if pendingTool && (nowMs - lastMs) > 10_000 && (nowMs - lastMs) < 300_000 {
+                claudeExplicit = "waiting"
+                lastAction = "⚠️ 等待你批准工具执行"
+            } else if claudeDone {
+                claudeExplicit = "done"
             }
 
             let trimmedFeed = Array(fFeed.suffix(8))

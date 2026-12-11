@@ -352,6 +352,8 @@ func (c *Collector) collectAntigravity() engineResult {
 		lastMs := it.mtimeMs
 		lastAction := "就绪"
 		explicit := ""
+		pendingWait := false
+		agyDone := false
 		sessTok := 0
 
 		for _, e := range entries {
@@ -381,12 +383,36 @@ func (c *Collector) collectAntigravity() engineResult {
 				}
 			}
 			tp := strVal(e["type"])
+			stUpper := strings.ToUpper(strVal(e["status"]))
 			switch {
 			case tp == "USER_INPUT":
+				pendingWait = false
+				agyDone = false
 				if ct := cleanText(strVal(e["content"]), 36); ct != "" {
 					title = ct
 				}
 			case tp == "PLANNER_RESPONSE":
+				tcs, _ := e["tool_calls"].([]any)
+				hasAsk := false
+				for _, tci := range tcs {
+					if tc, ok := tci.(map[string]any); ok {
+						nm := strings.ToLower(strVal(tc["name"]))
+						if strings.Contains(nm, "ask_question") || strings.Contains(nm, "request_feedback") {
+							hasAsk = true
+						}
+					}
+				}
+				if hasAsk {
+					pendingWait = true
+					agyDone = false
+					lastAction = "⚠️ 等待你的选择/确认"
+				} else if len(tcs) > 0 {
+					pendingWait = false
+					agyDone = false
+				} else if stUpper == "DONE" {
+					pendingWait = false
+					agyDone = true
+				}
 				raw := strVal(e["response"])
 				if raw == "" {
 					raw = strVal(e["content"])
@@ -395,36 +421,47 @@ func (c *Collector) collectAntigravity() engineResult {
 					raw = strVal(e["thinking"])
 				}
 				if ct := cleanText(raw, 96); ct != "" {
-					lastAction = ct
+					if !pendingWait {
+						lastAction = ct
+					}
 					res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "kind": "reply", "text": ct})
 				}
-				if strVal(e["status"]) == "RUNNING" {
-					explicit = "working"
+			case tp == "GENERIC":
+				if stUpper == "DONE" {
+					pendingWait = false
+				} else if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
+					pendingWait = true
+					lastAction = "⚠️ 等待你的确认"
 				}
 			case tp == "RUN_COMMAND" || tp == "COMMAND_STATUS":
-				raw := strVal(e["command"])
-				if raw == "" {
-					raw = strVal(e["content"])
+				agyDone = false
+				if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
+					pendingWait = true
+					lastAction = "⚠️ 等待你批准终端命令"
+				} else {
+					pendingWait = false
+					raw := strVal(e["command"])
+					if raw == "" {
+						raw = strVal(e["content"])
+					}
+					if ct := cleanText(raw, 90); ct != "" {
+						lastAction = "⌘ " + ct
+						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "kind": "tool", "text": lastAction})
+					}
 				}
-				if ct := cleanText(raw, 90); ct != "" {
-					lastAction = "⌘ " + ct
-					res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "kind": "tool", "text": lastAction})
+			case strings.Contains(strings.ToUpper(tp), "ASK"):
+				pendingWait = (stUpper != "DONE")
+				if pendingWait {
+					lastAction = "⚠️ 等待你的选择/确认"
 				}
-			case strings.Contains(tp, "ASK"):
-				explicit = "waiting"
-				lastAction = "等待你的选择/确认"
 			}
 		}
-		lastE := entries[len(entries)-1]
-		lSt := strings.ToUpper(strVal(lastE["status"]))
-		lTp := strings.ToUpper(strVal(lastE["type"]))
-		if lSt == "WAITING" || lSt == "PENDING_APPROVAL" || (strings.Contains(lTp, "ASK") && lSt != "DONE") {
+		if pendingWait {
 			explicit = "waiting"
-			lastAction = "⚠️ 等待你的确认或选择"
-		} else if lSt == "RUNNING" {
+		} else if agyDone {
+			explicit = "done"
+		} else if strings.ToUpper(strVal(entries[len(entries)-1]["status"])) == "RUNNING" {
 			explicit = "working"
-		} else if lSt == "DONE" && explicit == "waiting" {
-			explicit = ""
 		}
 		res.sessions = append(res.sessions, map[string]any{
 			"id": "agy-" + it.id, "engine": "antigravity", "engineLabel": "Antigravity",
@@ -661,6 +698,9 @@ func (c *Collector) collectClaude() engineResult {
 		lastMs := f.mtimeMs
 		lastAction := "就绪"
 		sessTok := 0
+		pendingWait := false
+		pendingTool := false
+		claudeDone := false
 
 		for _, e := range entries {
 			ts := parseTsMs(e["timestamp"], f.mtimeMs)
@@ -669,6 +709,9 @@ func (c *Collector) collectClaude() engineResult {
 			}
 			tp := strVal(e["type"])
 			if tp == "user" {
+				pendingWait = false
+				pendingTool = false
+				claudeDone = false
 				if msg, ok := e["message"].(map[string]any); ok {
 					var raw string
 					if s, ok := msg["content"].(string); ok {
@@ -687,6 +730,9 @@ func (c *Collector) collectClaude() engineResult {
 					}
 				}
 			} else if tp == "last-prompt" {
+				pendingWait = false
+				pendingTool = false
+				claudeDone = true
 				if ct := cleanText(strVal(e["lastPrompt"]), 36); ct != "" {
 					title = ct
 				}
@@ -713,51 +759,46 @@ func (c *Collector) collectClaude() engineResult {
 							res.recent = append(res.recent, inp+out)
 						}
 					}
-					if blocks, ok := m["content"].([]any); ok {
-						for _, bi := range blocks {
-							b, _ := bi.(map[string]any)
-							bt := strVal(b["type"])
-							if bt == "tool_use" {
-								lastAction = formatTool(strVal(b["name"]), b["input"])
-								res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "kind": "tool", "text": lastAction})
-							} else if bt == "text" {
-								if ct := cleanText(strVal(b["text"]), 96); ct != "" {
-									lastAction = ct
-									res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "kind": "reply", "text": ct})
-								}
+					blocks, _ := m["content"].([]any)
+					hasTool, hasAsk := false, false
+					for _, bi := range blocks {
+						b, _ := bi.(map[string]any)
+						bt := strVal(b["type"])
+						if bt == "tool_use" {
+							hasTool = true
+							nm := strings.ToLower(strVal(b["name"]))
+							if strings.Contains(nm, "ask") || strings.Contains(nm, "question") {
+								hasAsk = true
+							}
+							lastAction = formatTool(strVal(b["name"]), b["input"])
+							res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "kind": "tool", "text": lastAction})
+						} else if bt == "text" {
+							if ct := cleanText(strVal(b["text"]), 96); ct != "" {
+								lastAction = ct
+								res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "kind": "reply", "text": ct})
 							}
 						}
+					}
+					if hasAsk {
+						pendingWait, pendingTool, claudeDone = true, true, false
+						lastAction = "⚠️ 等待你的回答"
+					} else if hasTool {
+						pendingWait, pendingTool, claudeDone = false, true, false
+					} else if strVal(m["stop_reason"]) == "end_turn" || len(blocks) > 0 {
+						pendingWait, pendingTool, claudeDone = false, false, true
 					}
 				}
 			}
 		}
 
 		claudeExplicit := ""
-		if last := entries[len(entries)-1]; strVal(last["type"]) == "last-prompt" {
+		if pendingWait {
+			claudeExplicit = "waiting"
+		} else if pendingTool && (nowMs-lastMs) > 10_000 && (nowMs-lastMs) < 300_000 {
+			claudeExplicit = "waiting"
+			lastAction = "⚠️ 等待你批准工具执行"
+		} else if claudeDone {
 			claudeExplicit = "done"
-		} else if strVal(last["type"]) == "assistant" {
-			if m, ok := last["message"].(map[string]any); ok {
-				blocks, _ := m["content"].([]any)
-				hasTool, hasAsk := false, false
-				for _, bi := range blocks {
-					if b, ok := bi.(map[string]any); ok && strVal(b["type"]) == "tool_use" {
-						hasTool = true
-						nm := strings.ToLower(strVal(b["name"]))
-						if strings.Contains(nm, "ask") || strings.Contains(nm, "question") {
-							hasAsk = true
-						}
-					}
-				}
-				if hasAsk {
-					claudeExplicit = "waiting"
-					lastAction = "⚠️ 等待你的回答"
-				} else if hasTool && (nowMs-lastMs) > 10_000 && (nowMs-lastMs) < 300_000 {
-					claudeExplicit = "waiting"
-					lastAction = "⚠️ 等待你批准工具执行"
-				} else if strVal(m["stop_reason"]) == "end_turn" || (!hasTool && len(blocks) > 0) {
-					claudeExplicit = "done"
-				}
-			}
 		}
 
 		res.sessions = append(res.sessions, map[string]any{
