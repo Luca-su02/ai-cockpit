@@ -1,0 +1,884 @@
+import Foundation
+import Darwin
+
+final class TelemetryCollector {
+    private let fm = FileManager.default
+    private let home = NSHomeDirectory()
+    private struct CachedSummary {
+        let size: UInt64
+        let mtime: Double
+        let session: [String: Any]?
+        let feed: [[String: Any]]
+        let tokens: [String: Int]
+        let lastMs: Double
+        let explicit: String?
+        let rateLimit: [String: Any]?
+    }
+
+    private var prevStatus: [String: String] = [:]
+    private var lastAlertTime: [String: Double] = [:]
+    private var lastAlertedActivity: [String: Double] = [:]
+    private var fileSizes: [String: UInt64] = [:]
+    private var fileWriteAt: [String: Double] = [:]
+    private var summaryCache: [String: CachedSummary] = [:]
+    private var burnHistory: [Int] = Array(repeating: 0, count: 16)
+    private var lastBucket: Int = Int(Date().timeIntervalSince1970 / 15.0)
+
+    private static let cleanRegexes: [NSRegularExpression] = [
+        "<ADDITIONAL_METADATA>[\\s\\S]*?</ADDITIONAL_METADATA>",
+        "<SYSTEM_MESSAGE>[\\s\\S]*?</SYSTEM_MESSAGE>",
+        "<timestamp>[\\s\\S]*?</timestamp>",
+        "</?USER_REQUEST>",
+        "</?user_query>",
+        "<[^>]+>",
+        "\\*\\*",
+        "`+",
+        "\\s+"
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    private static let execPrefixRe = try? NSRegularExpression(pattern: "^//\\s*@exec:.*?\\}\\s*", options: [.caseInsensitive])
+    private static let uuidRe = try? NSRegularExpression(pattern: "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", options: [.caseInsensitive])
+    private let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private let isoBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    // Fast UTF-8-safe tail reader (slices to first newline byte BEFORE decoding so Chinese UTF-8 never breaks!)
+    private func readTail(_ path: String, maxBytes: Int = 300 * 1024) -> String {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return "" }
+        defer { try? fh.close() }
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let sizeNum = attrs[.size] as? NSNumber else { return "" }
+        let size = sizeNum.uint64Value
+        if size == 0 { return "" }
+        let start = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
+        try? fh.seek(toOffset: start)
+        var data = fh.readDataToEndOfFile()
+        if start > 0, let nlIdx = data.firstIndex(of: 0x0A) {
+            let next = data.index(after: nlIdx)
+            if next < data.endIndex {
+                data = data.subdata(in: next..<data.endIndex)
+            } else {
+                return ""
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func fileSig(_ path: String) -> (UInt64, Double)? {
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let sizeNum = attrs[.size] as? NSNumber,
+              let mdate = attrs[.modificationDate] as? Date else { return nil }
+        return (sizeNum.uint64Value, mdate.timeIntervalSince1970 * 1000.0)
+    }
+
+    private func cachedJsonLines(_ path: String, maxBytes: Int) -> [[String: Any]] {
+        return parseJsonLines(readTail(path, maxBytes: maxBytes))
+    }
+
+    private func parseJsonLines(_ text: String) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8) else { continue }
+            if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                out.append(obj)
+            }
+        }
+        return out
+    }
+
+    private func cleanText(_ raw: String?, maxLen: Int = 110) -> String {
+        guard var s = raw, !s.isEmpty else { return "" }
+        // Fast cap before regex to avoid scanning huge multi-KB strings
+        if s.count > 1200 { s = String(s.prefix(1200)) }
+        for re in Self.cleanRegexes {
+            s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
+        }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count > maxLen {
+            let endIdx = s.index(s.startIndex, offsetBy: maxLen - 1)
+            return String(s[..<endIdx]) + "…"
+        }
+        return s
+    }
+
+    private func formatTool(_ name: String, _ input: Any?) -> String {
+        let lower = name.lowercased()
+        if lower == "wait" { return "等待终端输出…" }
+        var raw = ""
+        if let str = input as? String {
+            raw = str
+        } else if let obj = input, JSONSerialization.isValidJSONObject(obj),
+                  let d = try? JSONSerialization.data(withJSONObject: obj),
+                  let s = String(data: d, encoding: .utf8) {
+            raw = s
+        }
+        if lower == "exec" || lower == "run_command" || lower == "bash" || lower == "shell" {
+            if let re = Self.execPrefixRe {
+                raw = re.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "")
+            }
+            let c = cleanText(raw, maxLen: 72)
+            return "执行 \(c.isEmpty ? "命令" : c)"
+        }
+        let c = cleanText(raw, maxLen: 72)
+        return c.isEmpty ? name : "\(name) · \(c)"
+    }
+
+    private func parseTsMs(_ val: Any?, fallback: Double) -> Double {
+        if let num = val as? NSNumber {
+            let d = num.doubleValue
+            return d > 1e12 ? d : d * 1000.0
+        }
+        if let s = val as? String {
+            if let d = isoFrac.date(from: s) ?? isoBasic.date(from: s) {
+                return d.timeIntervalSince1970 * 1000.0
+            }
+        }
+        return fallback
+    }
+
+    private func isToday(_ ms: Double) -> Bool {
+        let d = Date(timeIntervalSince1970: ms / 1000.0)
+        return Calendar.current.isDateInToday(d)
+    }
+
+    private func isThisWeek(_ ms: Double) -> Bool {
+        let d = Date(timeIntervalSince1970: ms / 1000.0)
+        return Calendar.current.isDate(d, equalTo: Date(), toGranularity: .weekOfYear)
+    }
+
+    private func isThisMonth(_ ms: Double) -> Bool {
+        let d = Date(timeIntervalSince1970: ms / 1000.0)
+        return Calendar.current.isDate(d, equalTo: Date(), toGranularity: .month)
+    }
+
+    private func nextWeekResetMs() -> Double {
+        if let iv = Calendar.current.dateInterval(of: .weekOfYear, for: Date()) {
+            return iv.end.timeIntervalSince1970 * 1000.0
+        }
+        return Date().addingTimeInterval(7 * 86400).timeIntervalSince1970 * 1000.0
+    }
+
+    private func nextMonthResetMs() -> Double {
+        if let iv = Calendar.current.dateInterval(of: .month, for: Date()) {
+            return iv.end.timeIntervalSince1970 * 1000.0
+        }
+        return Date().addingTimeInterval(30 * 86400).timeIntervalSince1970 * 1000.0
+    }
+
+    private func inferStatus(_ lastMs: Double, explicit: String? = nil) -> String {
+        let age = (Date().timeIntervalSince1970 * 1000.0 - lastMs) / 1000.0
+        if explicit == "waiting" && age < 600 { return "waiting" }
+        if explicit == "done" {
+            if age < 3 { return "working" }
+            if age < 180 { return "done" }
+            return "idle"
+        }
+        if explicit == "working" && age < 55 { return "working" }
+        if age < 45 { return "working" }
+        if age < 180 { return "done" }
+        return "idle"
+    }
+
+    private func findRecentFiles(in dir: String, ext: String, maxDepth: Int, limit: Int, skipDirs: Set<String> = []) -> [(path: String, mtimeMs: Double)] {
+        var found: [(String, Double)] = []
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        func walk(_ cur: String, _ depth: Int) {
+            if depth > maxDepth { return }
+            guard let items = try? fm.contentsOfDirectory(atPath: cur) else { return }
+            for name in items {
+                let full = (cur as NSString).appendingPathComponent(name)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: full, isDirectory: &isDir) else { continue }
+                if isDir.boolValue {
+                    if !skipDirs.contains(name) {
+                        walk(full, depth + 1)
+                    }
+                } else if name.hasSuffix(ext) {
+                    if let attrs = try? fm.attributesOfItem(atPath: full),
+                       let mdate = attrs[.modificationDate] as? Date {
+                        var mt = mdate.timeIntervalSince1970 * 1000.0
+                        let sz = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                        if let prevSz = fileSizes[full], sz != prevSz {
+                            fileWriteAt[full] = nowMs
+                        }
+                        fileSizes[full] = sz
+                        if let wAt = fileWriteAt[full], wAt > mt { mt = wAt }
+                        found.append((full, mt))
+                    }
+                }
+            }
+        }
+        walk(dir, 0)
+        found.sort { $0.1 > $1.1 }
+        return Array(found.prefix(limit))
+    }
+
+    private func intVal(_ v: Any?) -> Int {
+        if let n = v as? NSNumber { return n.intValue }
+        return 0
+    }
+
+    // 1. Antigravity
+    private func collectAntigravity() -> ([[String: Any]], [[String: Any]], [String: Int], [Int]) {
+        let brainDir = (home as NSString).appendingPathComponent(".gemini/antigravity/brain")
+        var sessions: [[String: Any]] = []
+        var feed: [[String: Any]] = []
+        var tokIn = 0, tokCache = 0, tokOut = 0, tokTotal = 0, weekTotal = 0
+        var recent: [Int] = []
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+
+        guard let dirs = try? fm.contentsOfDirectory(atPath: brainDir) else {
+            return (sessions, feed, ["input": 0, "cache": 0, "output": 0, "total": 0, "cycleTotal": 0], recent)
+        }
+        var items: [(String, String, Double)] = []
+        for id in dirs {
+            let p = (brainDir as NSString).appendingPathComponent("\(id)/.system_generated/logs/transcript.jsonl")
+            if let attrs = try? fm.attributesOfItem(atPath: p), let m = attrs[.modificationDate] as? Date {
+                items.append((id, p, m.timeIntervalSince1970 * 1000.0))
+            }
+        }
+        items.sort { $0.2 > $1.2 }
+
+        for (id, path, mtime) in items.prefix(12) {
+            if let sig = fileSig(path), let hit = summaryCache[path], hit.size == sig.0, hit.mtime == sig.1 {
+                if var s = hit.session {
+                    s["status"] = inferStatus(hit.lastMs, explicit: hit.explicit)
+                    sessions.append(s)
+                }
+                feed.append(contentsOf: hit.feed)
+                tokIn += hit.tokens["input"] ?? 0; tokCache += hit.tokens["cache"] ?? 0
+                tokOut += hit.tokens["output"] ?? 0; tokTotal += hit.tokens["total"] ?? 0
+                weekTotal += hit.tokens["cycleTotal"] ?? 0
+                continue
+            }
+            let entries = cachedJsonLines(path, maxBytes: 300 * 1024)
+            if entries.isEmpty { continue }
+            var title = "Antigravity \(String(id.prefix(6)))"
+            var model = "Gemini"
+            var lastMs = mtime
+            var lastAction = "就绪"
+            var explicit: String? = nil
+            var sessTok = 0
+            var fIn = 0, fCache = 0, fOut = 0, fTot = 0, fWeek = 0
+            var fFeed: [[String: Any]] = []
+
+            for e in entries {
+                let ts = parseTsMs(e["created_at"], fallback: mtime)
+                if ts > lastMs { lastMs = ts }
+                if let m = e["model"] as? String, !m.isEmpty { model = m }
+
+                let inp = intVal(e["input_tokens"])
+                let cache = intVal(e["cache_read_tokens"])
+                let out = intVal(e["output_tokens"])
+                if inp + out > 0 || cache > 0 {
+                    sessTok += inp + out
+                    if isToday(ts) {
+                        fIn += inp; fCache += cache; fOut += out; fTot += inp + out
+                    }
+                    if isThisWeek(ts) { fWeek += inp + out }
+                    if nowMs - ts < 60_000 { recent.append(inp + out) }
+                }
+
+                let type = e["type"] as? String ?? ""
+                if type == "USER_INPUT" {
+                    let c = cleanText(e["content"] as? String, maxLen: 36)
+                    if !c.isEmpty { title = c }
+                } else if type == "PLANNER_RESPONSE" {
+                    let resp = cleanText((e["response"] as? String) ?? (e["content"] as? String) ?? (e["thinking"] as? String), maxLen: 96)
+                    if !resp.isEmpty {
+                        lastAction = resp
+                        fFeed.append(["ts": ts, "engine": "antigravity", "kind": e["response"] != nil ? "reply" : "think", "text": resp])
+                    }
+                    if (e["status"] as? String) == "RUNNING" { explicit = "working" }
+                } else if type == "RUN_COMMAND" || type == "COMMAND_STATUS" {
+                    let txt = cleanText((e["command"] as? String) ?? (e["content"] as? String), maxLen: 90)
+                    if !txt.isEmpty {
+                        lastAction = "⌘ \(txt)"
+                        fFeed.append(["ts": ts, "engine": "antigravity", "kind": "tool", "text": lastAction])
+                    }
+                } else if type.contains("ASK") {
+                    explicit = "waiting"
+                    lastAction = "等待你的选择/确认"
+                }
+            }
+            if let last = entries.last, (last["status"] as? String) == "RUNNING" { explicit = "working" }
+
+            let trimmedFeed = Array(fFeed.suffix(8))
+            let sessObj: [String: Any] = [
+                "id": "agy-\(id)",
+                "engine": "antigravity",
+                "engineLabel": "Antigravity",
+                "title": title,
+                "model": model,
+                "status": inferStatus(lastMs, explicit: explicit),
+                "lastActivityAt": lastMs,
+                "tokens": sessTok,
+                "lastAction": lastAction
+            ]
+            let fTokens = ["input": fIn, "cache": fCache, "output": fOut, "total": fTot, "cycleTotal": fWeek]
+            if let sig = fileSig(path) {
+                summaryCache[path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: explicit, rateLimit: nil)
+            }
+            tokIn += fIn; tokCache += fCache; tokOut += fOut; tokTotal += fTot; weekTotal += fWeek
+            feed.append(contentsOf: trimmedFeed)
+            sessions.append(sessObj)
+        }
+        return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal, "cycleTotal": weekTotal], recent)
+    }
+
+    // 2. Codex
+    private func loadCodexIndex() -> [String: String] {
+        let p = (home as NSString).appendingPathComponent(".codex/session_index.jsonl")
+        var map: [String: String] = [:]
+        for row in cachedJsonLines(p, maxBytes: 256 * 1024) {
+            if let id = row["id"] as? String, let name = row["thread_name"] as? String {
+                map[id] = name
+            }
+        }
+        return map
+    }
+
+    private func readFirstLine(_ path: String) -> [String: Any]? {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        var data = fh.readData(ofLength: 8192)
+        if let nlIdx = data.firstIndex(of: 0x0A) {
+            data = data.subdata(in: 0..<nlIdx)
+        }
+        let first = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard first.hasPrefix("{"), let d = first.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+    }
+
+    private func collectCodex() -> ([[String: Any]], [[String: Any]], [String: Int], [Int], [String: Any]?) {
+        let dir = (home as NSString).appendingPathComponent(".codex/sessions")
+        var sessions: [[String: Any]] = []
+        var seenThreadIds = Set<String>()
+        var feed: [[String: Any]] = []
+        var tokIn = 0, tokCache = 0, tokOut = 0, tokTotal = 0
+        var recent: [Int] = []
+        var rateLimit: [String: Any]? = nil
+        var rlTs: Double = 0
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let titleMap = loadCodexIndex()
+
+        for f in findRecentFiles(in: dir, ext: ".jsonl", maxDepth: 4, limit: 24) {
+            if let sig = fileSig(f.path), let hit = summaryCache[f.path], hit.size == sig.0, hit.mtime == sig.1 {
+                if var s = hit.session, let sid = s["id"] as? String, !seenThreadIds.contains(sid) {
+                    seenThreadIds.insert(sid)
+                    s["status"] = inferStatus(hit.lastMs, explicit: hit.explicit)
+                    sessions.append(s)
+                }
+                feed.append(contentsOf: hit.feed)
+                tokIn += hit.tokens["input"] ?? 0; tokCache += hit.tokens["cache"] ?? 0
+                tokOut += hit.tokens["output"] ?? 0; tokTotal += hit.tokens["total"] ?? 0
+                if let rl = hit.rateLimit, hit.lastMs >= rlTs { rlTs = hit.lastMs; rateLimit = rl }
+                continue
+            }
+            let entries = cachedJsonLines(f.path, maxBytes: 340 * 1024)
+            if entries.isEmpty { continue }
+
+            var isSubagent = false
+            if let meta = readFirstLine(f.path),
+               (meta["type"] as? String) == "session_meta",
+               let mp = meta["payload"] as? [String: Any] {
+                if let pt = mp["parent_thread_id"] as? String, !pt.isEmpty { isSubagent = true }
+                if let mid = mp["id"] as? String, let sid = mp["session_id"] as? String, !mid.isEmpty, !sid.isEmpty, mid != sid { isSubagent = true }
+                if let src = mp["source"] as? String, src.lowercased().contains("subagent") { isSubagent = true }
+                if let srcDict = mp["source"] as? [String: Any], srcDict["subagent"] != nil { isSubagent = true }
+            }
+
+            let base = ((f.path as NSString).lastPathComponent as NSString).deletingPathExtension
+            if base.contains("_") { isSubagent = true }
+
+            var threadId = base
+            if let re = Self.uuidRe, let m = re.firstMatch(in: base, range: NSRange(base.startIndex..., in: base)),
+               let rng = Range(m.range(at: 1), in: base) {
+                threadId = String(base[rng])
+            }
+            var model = "Codex"
+            var lastMs = f.mtimeMs
+            var lastAction = "运行中"
+            var sessTok = 0
+            var fIn = 0, fCache = 0, fOut = 0, fTot = 0
+            var fFeed: [[String: Any]] = []
+            var fRateLimit: [String: Any]? = nil
+
+            for e in entries {
+                let ts = parseTsMs(e["timestamp"], fallback: f.mtimeMs)
+                if ts > lastMs { lastMs = ts }
+                let type = e["type"] as? String ?? ""
+                let p = e["payload"] as? [String: Any] ?? [:]
+
+                if type == "token_usage_record" {
+                    if let tid = p["thread_id"] as? String { threadId = tid }
+                    if let m = p["model"] as? String { model = m }
+                    if let u = p["usage"] as? [String: Any] {
+                        let inp = intVal(u["input_tokens"])
+                        let cache = intVal(u["cached_input_tokens"])
+                        let out = intVal(u["output_tokens"])
+                        let nonCached = max(0, inp - cache)
+                        if isToday(ts) {
+                            fIn += nonCached; fCache += cache; fOut += out; fTot += nonCached + out
+                        }
+                        if nowMs - ts < 60_000 { recent.append(nonCached + out) }
+                    }
+                    if let ttu = p["thread_token_usage"] as? [String: Any] {
+                        sessTok = intVal(ttu["total_tokens"])
+                    }
+                } else if type == "event_msg", (p["type"] as? String) == "token_count" {
+                    if let rls = p["rate_limits"] as? [String: Any],
+                       let pri = rls["primary"] as? [String: Any] {
+                        var rlObj: [String: Any] = [
+                            "usedPercent": (pri["used_percent"] as? NSNumber)?.doubleValue ?? 0,
+                            "windowMinutes": intVal(pri["window_minutes"])
+                        ]
+                        if let ra = (pri["resets_at"] as? NSNumber)?.doubleValue { rlObj["resetsAt"] = ra * 1000.0 }
+                        fRateLimit = rlObj
+                        if ts >= rlTs { rlTs = ts; rateLimit = rlObj }
+                    }
+                } else if type == "response_item", !isSubagent {
+                    let pt = p["type"] as? String ?? ""
+                    if pt == "custom_tool_call" || pt == "function_call" {
+                        let name = p["name"] as? String ?? "tool"
+                        lastAction = formatTool(name, p["input"] ?? p["arguments"])
+                        fFeed.append(["ts": ts, "engine": "codex", "kind": "tool", "text": lastAction])
+                    } else if pt == "message", (p["role"] as? String) == "assistant",
+                              let arr = p["content"] as? [[String: Any]] {
+                        let joined = arr.compactMap { $0["text"] as? String }.joined(separator: " ")
+                        let cleaned = cleanText(joined, maxLen: 96)
+                        if !cleaned.isEmpty {
+                            lastAction = cleaned
+                            fFeed.append(["ts": ts, "engine": "codex", "kind": "reply", "text": cleaned])
+                        }
+                    }
+                }
+            }
+
+            var codexExplicit: String? = nil
+            if let last = entries.last, (last["type"] as? String) == "event_msg",
+               let lp = last["payload"] as? [String: Any] {
+                let pt = lp["type"] as? String ?? ""
+                if pt == "task_complete" || pt == "turn_aborted" { codexExplicit = "done" }
+            }
+
+            let trimmedFeed = Array(fFeed.suffix(8))
+            let fTokens = ["input": fIn, "cache": fCache, "output": fOut, "total": fTot]
+            var sessObj: [String: Any]? = nil
+            if !isSubagent, let indexedTitle = titleMap[threadId], !indexedTitle.isEmpty {
+                sessObj = [
+                    "id": "codex-\(threadId)",
+                    "engine": "codex",
+                    "engineLabel": "Codex",
+                    "title": cleanText(indexedTitle, maxLen: 36),
+                    "model": model,
+                    "status": inferStatus(lastMs, explicit: codexExplicit),
+                    "lastActivityAt": lastMs,
+                    "tokens": sessTok,
+                    "lastAction": lastAction
+                ]
+            }
+            if let sig = fileSig(f.path) {
+                summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: codexExplicit, rateLimit: fRateLimit)
+            }
+            tokIn += fIn; tokCache += fCache; tokOut += fOut; tokTotal += fTot
+            feed.append(contentsOf: trimmedFeed)
+            if let s = sessObj, let sid = s["id"] as? String, !seenThreadIds.contains(sid) {
+                seenThreadIds.insert(sid)
+                sessions.append(s)
+            }
+        }
+        return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal], recent, rateLimit)
+    }
+
+    // 3. Claude Code
+    private func collectClaude() -> ([[String: Any]], [[String: Any]], [String: Int], [Int]) {
+        let dir = (home as NSString).appendingPathComponent(".claude/projects")
+        var sessions: [[String: Any]] = []
+        var feed: [[String: Any]] = []
+        var tokIn = 0, tokCache = 0, tokOut = 0, tokTotal = 0, weekTotal = 0
+        var recent: [Int] = []
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+
+        for f in findRecentFiles(in: dir, ext: ".jsonl", maxDepth: 3, limit: 12) {
+            if let sig = fileSig(f.path), let hit = summaryCache[f.path], hit.size == sig.0, hit.mtime == sig.1 {
+                if var s = hit.session {
+                    s["status"] = inferStatus(hit.lastMs, explicit: hit.explicit)
+                    sessions.append(s)
+                }
+                feed.append(contentsOf: hit.feed)
+                tokIn += hit.tokens["input"] ?? 0; tokCache += hit.tokens["cache"] ?? 0
+                tokOut += hit.tokens["output"] ?? 0; tokTotal += hit.tokens["total"] ?? 0
+                weekTotal += hit.tokens["cycleTotal"] ?? 0
+                continue
+            }
+            let entries = cachedJsonLines(f.path, maxBytes: 240 * 1024)
+            if entries.isEmpty { continue }
+            let id = ((f.path as NSString).lastPathComponent as NSString).deletingPathExtension
+            var title = "Claude \(String(id.prefix(6)))"
+            var model = "Claude"
+            var lastMs = f.mtimeMs
+            var lastAction = "就绪"
+            var sessTok = 0
+            var fIn = 0, fCache = 0, fOut = 0, fTot = 0, fWeek = 0
+            var fFeed: [[String: Any]] = []
+
+            for e in entries {
+                let ts = parseTsMs(e["timestamp"], fallback: f.mtimeMs)
+                if ts > lastMs { lastMs = ts }
+                let type = e["type"] as? String ?? ""
+
+                if type == "user", let msg = e["message"] as? [String: Any] {
+                    var raw = ""
+                    if let s = msg["content"] as? String { raw = s }
+                    else if let arr = msg["content"] as? [[String: Any]] {
+                        raw = arr.compactMap { $0["text"] as? String }.joined(separator: " ")
+                    }
+                    let c = cleanText(raw, maxLen: 36)
+                    if !c.isEmpty { title = c }
+                } else if type == "last-prompt", let lp = e["lastPrompt"] as? String {
+                    let c = cleanText(lp, maxLen: 36)
+                    if !c.isEmpty { title = c }
+                } else if type == "assistant", let m = e["message"] as? [String: Any] {
+                    if let mod = m["model"] as? String, mod != "<synthetic>" { model = mod }
+                    if let u = m["usage"] as? [String: Any] {
+                        let inp = intVal(u["input_tokens"])
+                        let cache = intVal(u["cache_read_input_tokens"])
+                        let out = intVal(u["output_tokens"])
+                        sessTok += inp + out
+                        if isToday(ts) { fIn += inp; fCache += cache; fOut += out; fTot += inp + out }
+                        if isThisWeek(ts) { fWeek += inp + out }
+                        if nowMs - ts < 60_000 { recent.append(inp + out) }
+                    }
+                    if let blocks = m["content"] as? [[String: Any]] {
+                        for b in blocks {
+                            let bt = b["type"] as? String ?? ""
+                            if bt == "tool_use" {
+                                lastAction = formatTool(b["name"] as? String ?? "tool", b["input"])
+                                fFeed.append(["ts": ts, "engine": "claude", "kind": "tool", "text": lastAction])
+                            } else if bt == "text", let txt = b["text"] as? String {
+                                let c = cleanText(txt, maxLen: 96)
+                                if !c.isEmpty {
+                                    lastAction = c
+                                    fFeed.append(["ts": ts, "engine": "claude", "kind": "reply", "text": c])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            var claudeExplicit: String? = nil
+            if let last = entries.last {
+                let lt = last["type"] as? String ?? ""
+                if lt == "last-prompt" { claudeExplicit = "done" }
+                else if lt == "assistant", let m = last["message"] as? [String: Any] {
+                    let sr = m["stop_reason"] as? String ?? ""
+                    let blocks = m["content"] as? [[String: Any]] ?? []
+                    let hasTool = blocks.contains { ($0["type"] as? String) == "tool_use" }
+                    if sr == "end_turn" || (!hasTool && !blocks.isEmpty) { claudeExplicit = "done" }
+                }
+            }
+
+            let trimmedFeed = Array(fFeed.suffix(8))
+            let sessObj: [String: Any] = [
+                "id": "claude-\(id)", "engine": "claude", "engineLabel": "Claude",
+                "title": title, "model": model, "status": inferStatus(lastMs, explicit: claudeExplicit),
+                "lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction
+            ]
+            let fTokens = ["input": fIn, "cache": fCache, "output": fOut, "total": fTot, "cycleTotal": fWeek]
+            if let sig = fileSig(f.path) {
+                summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: claudeExplicit, rateLimit: nil)
+            }
+            tokIn += fIn; tokCache += fCache; tokOut += fOut; tokTotal += fTot; weekTotal += fWeek
+            feed.append(contentsOf: trimmedFeed)
+            sessions.append(sessObj)
+        }
+        return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal, "cycleTotal": weekTotal], recent)
+    }
+
+    // 4. Grok Build
+    private func collectGrok() -> ([[String: Any]], [[String: Any]], [String: Int], [Int]) {
+        let dir = (home as NSString).appendingPathComponent(".grok/agent-host-daemon/projects")
+        var sessions: [[String: Any]] = []
+        var feed: [[String: Any]] = []
+        var tokIn = 0, tokOut = 0, tokTotal = 0, monthTotal = 0
+        var recent: [Int] = []
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+
+        let files = findRecentFiles(in: dir, ext: ".jsonl", maxDepth: 4, limit: 12, skipDirs: ["subagents", "assets", "terminals"])
+
+        for f in files {
+            if let sig = fileSig(f.path), let hit = summaryCache[f.path], hit.size == sig.0, hit.mtime == sig.1 {
+                if var s = hit.session {
+                    s["status"] = inferStatus(hit.lastMs, explicit: hit.explicit)
+                    sessions.append(s)
+                }
+                feed.append(contentsOf: hit.feed)
+                tokIn += hit.tokens["input"] ?? 0; tokOut += hit.tokens["output"] ?? 0
+                tokTotal += hit.tokens["total"] ?? 0; monthTotal += hit.tokens["cycleTotal"] ?? 0
+                continue
+            }
+            let entries = cachedJsonLines(f.path, maxBytes: 240 * 1024)
+            if entries.isEmpty { continue }
+            let id = ((f.path as NSString).lastPathComponent as NSString).deletingPathExtension
+            var title = "Grok \(String(id.prefix(6)))"
+            let lastMs = f.mtimeMs
+            var lastAction = "就绪"
+            var sessTok = 0
+            var fIn = 0, fOut = 0, fTot = 0, fMonth = 0
+            var fFeed: [[String: Any]] = []
+
+            for e in entries {
+                let role = e["role"] as? String ?? ""
+                let msg = e["message"] as? [String: Any] ?? [:]
+                let blocks = msg["content"] as? [[String: Any]] ?? []
+                if role == "user" {
+                    let txt = blocks.compactMap { $0["text"] as? String }.joined(separator: " ")
+                    let c = cleanText(txt, maxLen: 38)
+                    if !c.isEmpty { title = c }
+                    let est = txt.count / 3
+                    sessTok += est
+                    if isToday(lastMs) { fIn += est; fTot += est }
+                    if isThisMonth(lastMs) { fMonth += est }
+                } else if role == "assistant" {
+                    for b in blocks {
+                        let bt = b["type"] as? String ?? ""
+                        if bt == "tool_use" {
+                            lastAction = formatTool(b["name"] as? String ?? "tool", b["input"])
+                            fFeed.append(["ts": lastMs, "engine": "grok", "kind": "tool", "text": lastAction])
+                        } else if bt == "text", let txt = b["text"] as? String {
+                            let c = cleanText(txt, maxLen: 96)
+                            if !c.isEmpty {
+                                lastAction = c
+                                fFeed.append(["ts": lastMs, "engine": "grok", "kind": "reply", "text": c])
+                            }
+                            let est = txt.count / 3
+                            sessTok += est
+                            if isToday(lastMs) { fOut += est; fTot += est }
+                            if isThisMonth(lastMs) { fMonth += est }
+                            if nowMs - lastMs < 60_000 { recent.append(est) }
+                        }
+                    }
+                }
+            }
+
+            var grokExplicit: String? = nil
+            if let last = entries.last, (last["role"] as? String) == "assistant" {
+                let msg = last["message"] as? [String: Any] ?? [:]
+                let blocks = msg["content"] as? [[String: Any]] ?? []
+                let hasTool = blocks.contains { ($0["type"] as? String) == "tool_use" }
+                let hasText = blocks.contains { ($0["type"] as? String) == "text" && !((($0["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+                if !hasTool && hasText { grokExplicit = "done" }
+            }
+
+            let trimmedFeed = Array(fFeed.suffix(8))
+            let sessObj: [String: Any] = [
+                "id": "grok-\(id)", "engine": "grok", "engineLabel": "Grok Build",
+                "title": title, "model": "Grok", "status": inferStatus(lastMs, explicit: grokExplicit),
+                "lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction
+            ]
+            let fTokens = ["input": fIn, "cache": 0, "output": fOut, "total": fTot, "cycleTotal": fMonth]
+            if let sig = fileSig(f.path) {
+                summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: grokExplicit, rateLimit: nil)
+            }
+            tokIn += fIn; tokOut += fOut; tokTotal += fTot; monthTotal += fMonth
+            feed.append(contentsOf: trimmedFeed)
+            sessions.append(sessObj)
+        }
+        return (sessions, feed, ["input": tokIn, "cache": 0, "output": tokOut, "total": tokTotal, "cycleTotal": monthTotal], recent)
+    }
+
+    // 5. DeepSeek Harness (~/.dsh/storages/session_projcache/sessions/*.json)
+    private func collectDeepSeek() -> ([[String: Any]], [[String: Any]], [String: Int], [Int]) {
+        let dir = (home as NSString).appendingPathComponent(".dsh/storages/session_projcache/sessions")
+        var sessions: [[String: Any]] = []
+        var feed: [[String: Any]] = []
+        var tokIn = 0, tokCache = 0, tokOut = 0, tokTotal = 0, weekTotal = 0
+        var recent: [Int] = []
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+
+        for f in findRecentFiles(in: dir, ext: ".json", maxDepth: 1, limit: 16) {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: f.path)),
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let rec = root["record"] as? [String: Any],
+                  let rows = rec["rows"] as? [String: Any] else { continue }
+
+            // Skip blank sessions or subagents
+            if let meta = (rows["sessionListMetadata"] as? [String: Any])?["val"] as? [String: Any],
+               (meta["blank"] as? Bool) == true { continue }
+            if let sub = (rows["subagent"] as? [String: Any])?["val"] as? [String: Any], !sub.isEmpty { continue }
+
+            let id = ((f.path as NSString).lastPathComponent as NSString).deletingPathExtension
+            let rawTitle = ((rows["title"] as? [String: Any])?["val"] as? String) ?? "DeepSeek \(String(id.prefix(6)))"
+            let title = cleanText(rawTitle, maxLen: 36)
+
+            var model = "DeepSeek"
+            if let ms = (rows["modelSelection"] as? [String: Any])?["val"] as? [String: Any],
+               let lu = ms["lastUsed"] as? [String: Any],
+               let m = lu["model"] as? String, !m.isEmpty {
+                model = m
+            }
+
+            let lastMs = f.mtimeMs
+            var sessTok = 0
+            if let tu = (rows["tokenUsage"] as? [String: Any])?["val"] as? [String: Any],
+               let totals = tu["totals"] as? [String: Any] {
+                let inp = intVal(totals["uncachedInputTokens"])
+                let out = intVal(totals["outputTokens"])
+                let cache = intVal(totals["cacheReadTokens"])
+                sessTok = inp + out
+                if isToday(lastMs) {
+                    tokIn += inp; tokOut += out; tokCache += cache; tokTotal += inp + out
+                }
+                if isThisWeek(lastMs) { weekTotal += inp + out }
+                if nowMs - lastMs < 60_000, let lastB = (tu["last"] as? [String: Any])?["buckets"] as? [String: Any] {
+                    recent.append(intVal(lastB["uncachedInputTokens"]) + intVal(lastB["outputTokens"]))
+                }
+            }
+
+            let tb = (rows["turnBoundary"] as? [String: Any])?["val"] as? [String: Any]
+            let stats = (rows["sessionStats"] as? [String: Any])?["val"] as? [String: Any]
+            let turnOpen = (tb?["openTurnStartSeq"] != nil && !(tb?["openTurnStartSeq"] is NSNull))
+                || (stats?["openStep"] != nil && !(stats?["openStep"] is NSNull))
+            let explicit = turnOpen ? "working" : "done"
+            let turns = intVal(stats?["turns"])
+            let steps = intVal(stats?["steps"])
+            let lastAction = turnOpen ? "执行中 · 第 \(max(1, turns)) 轮" : "已完成 · 共 \(turns) 轮 / \(steps) 步"
+
+            feed.append(["ts": lastMs, "engine": "deepseek", "kind": "reply", "text": "\(title) · \(lastAction)"])
+            sessions.append([
+                "id": "dsh-\(id)",
+                "engine": "deepseek",
+                "engineLabel": "DeepSeek",
+                "title": title,
+                "model": model,
+                "status": inferStatus(lastMs, explicit: explicit),
+                "lastActivityAt": lastMs,
+                "tokens": sessTok,
+                "lastAction": lastAction
+            ])
+        }
+        return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal, "cycleTotal": weekTotal], recent)
+    }
+
+    private func systemMetrics() -> (Int, Int) {
+        var loads = [Double](repeating: 0, count: 3)
+        getloadavg(&loads, 3)
+        let cores = max(1, ProcessInfo.processInfo.processorCount)
+        let cpuPct = min(100, Int((loads[0] / Double(cores)) * 100.0))
+
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let res = withUnsafeMutablePointer(to: &stats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        var memPct = 50
+        if res == KERN_SUCCESS {
+            let pageSize = Double(vm_kernel_page_size)
+            let active = Double(stats.active_count + stats.wire_count + stats.compressor_page_count) * pageSize
+            let total = Double(ProcessInfo.processInfo.physicalMemory)
+            memPct = min(100, max(1, Int((active / total) * 100.0)))
+        }
+        return (cpuPct, memPct)
+    }
+
+    func buildSnapshotJSON() -> String {
+        let agy = collectAntigravity()
+        let codex = collectCodex()
+        let claude = collectClaude()
+        let grok = collectGrok()
+        let dsh = collectDeepSeek()
+
+        let allSessions = (agy.0 + codex.0 + claude.0 + grok.0 + dsh.0)
+            .sorted { ($0["lastActivityAt"] as? Double ?? 0) > ($1["lastActivityAt"] as? Double ?? 0) }
+            .prefix(24)
+        let sessArr = Array(allSessions)
+
+        var alerts: [[String: Any]] = []
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        for s in sessArr {
+            guard let id = s["id"] as? String, let st = s["status"] as? String else { continue }
+            let actMs = s["lastActivityAt"] as? Double ?? 0
+            if let prev = prevStatus[id], prev != st {
+                let lastAt = lastAlertTime[id] ?? 0
+                let lastAct = lastAlertedActivity[id] ?? 0
+                let cooledDown = (nowMs - lastAt) > 180_000
+                if prev == "working" && st == "done" && cooledDown && actMs > lastAct {
+                    lastAlertTime[id] = nowMs
+                    lastAlertedActivity[id] = actMs
+                    alerts.append(["id": "\(id)-\(Int(nowMs))", "type": "done", "engine": s["engine"] ?? "", "title": s["title"] ?? "", "ts": nowMs])
+                } else if st == "waiting" && cooledDown {
+                    lastAlertTime[id] = nowMs
+                    alerts.append(["id": "\(id)-\(Int(nowMs))", "type": "waiting", "engine": s["engine"] ?? "", "title": s["title"] ?? "", "ts": nowMs])
+                }
+            }
+            prevStatus[id] = st
+        }
+
+        let allFeed = Array((agy.1 + codex.1 + claude.1 + grok.1 + dsh.1)
+            .sorted { ($0["ts"] as? Double ?? 0) > ($1["ts"] as? Double ?? 0) }
+            .prefix(30))
+
+        let totalToday = (agy.2["total"] ?? 0) + (codex.2["total"] ?? 0) + (claude.2["total"] ?? 0) + (grok.2["total"] ?? 0) + (dsh.2["total"] ?? 0)
+        let cacheToday = (agy.2["cache"] ?? 0) + (codex.2["cache"] ?? 0) + (claude.2["cache"] ?? 0) + (dsh.2["cache"] ?? 0)
+        let burn = (agy.3 + codex.3 + claude.3 + grok.3 + dsh.3).reduce(0, +)
+
+        let bucket = Int(Date().timeIntervalSince1970 / 15.0)
+        if bucket != lastBucket {
+            burnHistory.append(burn)
+            if burnHistory.count > 16 { burnHistory.removeFirst() }
+            lastBucket = bucket
+        } else {
+            burnHistory[burnHistory.count - 1] = burn
+        }
+
+        let wCount = sessArr.filter { ($0["status"] as? String) == "working" }.count
+        let waitCount = sessArr.filter { ($0["status"] as? String) == "waiting" }.count
+        let dCount = sessArr.filter { ($0["status"] as? String) == "done" }.count
+        let gState = waitCount > 0 ? "waiting" : (wCount > 0 ? "working" : (dCount > 0 ? "done" : "idle"))
+
+        let (cpuPct, memPct) = systemMetrics()
+
+        var summary: [String: Any] = [
+            "totalTokensToday": totalToday,
+            "totalCacheToday": cacheToday,
+            "burnRatePerMin": burn,
+            "burnHistory": burnHistory,
+            "weekResetAt": nextWeekResetMs(),
+            "monthResetAt": nextMonthResetMs(),
+            "engines": [
+                "antigravity": agy.2,
+                "codex": codex.2,
+                "claude": claude.2,
+                "grok": grok.2,
+                "deepseek": dsh.2
+            ]
+        ]
+        if let rl = codex.4 { summary["codexRateLimit"] = rl }
+
+        let root: [String: Any] = [
+            "ts": nowMs,
+            "globalState": gState,
+            "counts": ["working": wCount, "waiting": waitCount, "done": dCount, "total": sessArr.count],
+            "summary": summary,
+            "system": ["cpuPct": cpuPct, "memPct": memPct],
+            "sessions": sessArr,
+            "feed": allFeed,
+            "alerts": alerts
+        ]
+
+        guard let data = try? JSONSerialization.data(withJSONObject: root),
+              let json = String(data: data, encoding: .utf8) else { return "{}" }
+        return json
+    }
+}

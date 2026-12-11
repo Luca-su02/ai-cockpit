@@ -1,0 +1,2032 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Cockpit</title>
+  <style>
+    :root {
+      --bg-base: #d8e4fb;
+      --mesh-1: #bfd6ff;
+      --mesh-2: #dcc8ff;
+      --mesh-3: #ffd9c7;
+      --mesh-4: #b9f0e0;
+      --glass: rgba(255, 255, 255, 0.74);
+      --glass-hi: rgba(255, 255, 255, 0.92);
+      --glass-lo: rgba(255, 255, 255, 0.48);
+      --rim: rgba(255, 255, 255, 0.96);
+      --rim-outer: rgba(20, 38, 80, 0.10);
+      --shadow-card:
+        0 16px 40px -12px rgba(20, 36, 78, 0.16),
+        0 2px 6px rgba(20, 36, 78, 0.06),
+        inset 0 1px 0 rgba(255, 255, 255, 0.98);
+      --shadow-pill:
+        0 8px 22px -6px rgba(20, 36, 78, 0.14),
+        inset 0 1px 0 rgba(255, 255, 255, 0.96);
+      --ink-1: #0c1222;
+      --ink-2: #414c63;
+      --ink-3: #717d96;
+      --hairline: rgba(12, 18, 34, 0.08);
+      --track: rgba(12, 18, 34, 0.09);
+      --pill-soft: rgba(12, 18, 34, 0.055);
+      --blue: #007aff;
+      --indigo: #5856d6;
+      --teal: #0ca69c;
+      --green: #1db954;
+      --amber: #f59e0b;
+      --coral: #ff4d4f;
+      --grok: #9333ea;
+      --deepseek: #4d6bfe;
+      --accent-glow: transparent;
+      --card-radius: 20px;
+      --ui-scale: 1;
+    }
+
+    /* Theme 2: Dark Aurora Glass */
+    body.theme-dark {
+      --bg-base: #070b16;
+      --mesh-1: #102046;
+      --mesh-2: #201242;
+      --mesh-3: #0b2b33;
+      --mesh-4: #1f1436;
+      --glass: rgba(20, 26, 42, 0.70);
+      --glass-hi: rgba(31, 40, 62, 0.86);
+      --glass-lo: rgba(255, 255, 255, 0.055);
+      --rim: rgba(255, 255, 255, 0.16);
+      --rim-outer: rgba(0, 0, 0, 0.45);
+      --shadow-card:
+        0 18px 46px -10px rgba(0, 0, 0, 0.55),
+        inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      --shadow-pill:
+        0 10px 26px -4px rgba(0, 0, 0, 0.5),
+        inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      --ink-1: #f5f8ff;
+      --ink-2: #b0bcd4;
+      --ink-3: #74829e;
+      --hairline: rgba(255, 255, 255, 0.09);
+      --track: rgba(255, 255, 255, 0.11);
+      --pill-soft: rgba(255, 255, 255, 0.09);
+    }
+
+    /* Theme 3: AI Cyber (赛博 HUD) */
+    body.theme-cyber {
+      --bg-base: #03060e;
+      --mesh-1: #041e33;
+      --mesh-2: #22062e;
+      --mesh-3: #032629;
+      --mesh-4: #1a0726;
+      --glass: rgba(7, 14, 28, 0.76);
+      --glass-hi: rgba(12, 24, 46, 0.88);
+      --glass-lo: rgba(0, 240, 255, 0.045);
+      --rim: rgba(0, 240, 255, 0.32);
+      --rim-outer: rgba(0, 240, 255, 0.12);
+      --shadow-card:
+        0 0 28px -8px rgba(0, 240, 255, 0.22),
+        0 16px 40px rgba(0, 0, 0, 0.68),
+        inset 0 1px 0 rgba(0, 240, 255, 0.35);
+      --shadow-pill:
+        0 0 18px -4px rgba(0, 240, 255, 0.28),
+        inset 0 1px 0 rgba(0, 240, 255, 0.35);
+      --ink-1: #e6fbff;
+      --ink-2: #8ad8eb;
+      --ink-3: #4f8599;
+      --hairline: rgba(0, 240, 255, 0.14);
+      --track: rgba(0, 240, 255, 0.12);
+      --pill-soft: rgba(0, 240, 255, 0.09);
+      --blue: #00f0ff;
+      --indigo: #7c5cff;
+      --teal: #00ff9d;
+      --green: #00ff9d;
+      --amber: #ffb800;
+      --coral: #ff2a85;
+      --grok: #d946ef;
+      --deepseek: #3b82f6;
+      --accent-glow: rgba(0, 240, 255, 0.45);
+      --card-radius: 14px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", sans-serif;
+      color: var(--ink-1);
+      background: var(--bg-base);
+    }
+
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      background:
+        radial-gradient(ellipse 60% 90% at 10% 15%, var(--mesh-1) 0%, transparent 62%),
+        radial-gradient(ellipse 55% 80% at 90% 12%, var(--mesh-4) 0%, transparent 60%),
+        radial-gradient(ellipse 60% 85% at 55% 98%, var(--mesh-3) 0%, transparent 65%),
+        radial-gradient(ellipse 52% 68% at 30% 72%, var(--mesh-2) 0%, transparent 62%),
+        var(--bg-base);
+      transition: background 0.45s ease;
+    }
+
+    /* Cyber Grid Overlay (only visible in AI Cyber theme) */
+    .cyber-grid {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      opacity: 0;
+      background-image:
+        linear-gradient(rgba(0, 240, 255, 0.055) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 240, 255, 0.055) 1px, transparent 1px);
+      background-size: 28px 28px;
+      transition: opacity 0.4s ease;
+    }
+    body.theme-cyber .cyber-grid { opacity: 1; }
+
+    .aurora {
+      position: fixed;
+      border-radius: 50%;
+      filter: blur(74px);
+      pointer-events: none;
+      z-index: 0;
+      opacity: 0.5;
+      animation: floatOrb 20s ease-in-out infinite alternate;
+    }
+    .aurora-a { width: 34vw; height: 34vw; left: -6vw; top: -18vh; background: linear-gradient(135deg, #6ab3ff, #9b82ff); }
+    .aurora-b { width: 30vw; height: 30vw; right: -4vw; bottom: -20vh; background: linear-gradient(135deg, #6de8c8, #6eb6ff); animation-delay: -7s; }
+    .aurora-c { width: 24vw; height: 24vw; left: 44vw; top: 10vh; background: #ffbfa6; opacity: 0.34; animation-delay: -13s; }
+    body.theme-dark .aurora { opacity: 0.24; }
+    body.theme-cyber .aurora-a { background: #00f0ff; opacity: 0.16; }
+    body.theme-cyber .aurora-b { background: #ff2a85; opacity: 0.16; }
+    body.theme-cyber .aurora-c { background: #00ff9d; opacity: 0.12; }
+
+    @keyframes floatOrb {
+      0% { transform: translate(0, 0) scale(1); }
+      100% { transform: translate(3vw, 4vh) scale(1.08); }
+    }
+
+    /* Ultra-clean macOS overlay scrollbar (never shows bright white bar!) */
+    .scroll-area {
+      overflow-y: auto;
+      overflow-x: hidden;
+      scrollbar-width: none;
+    }
+    .scroll-area::-webkit-scrollbar { width: 4px; background: transparent; }
+    .scroll-area::-webkit-scrollbar-track { background: transparent; }
+    .scroll-area::-webkit-scrollbar-thumb {
+      background: rgba(120, 140, 175, 0.28);
+      border-radius: 999px;
+    }
+    body.theme-cyber .scroll-area::-webkit-scrollbar-thumb {
+      background: rgba(0, 240, 255, 0.28);
+    }
+    .scroll-area::-webkit-scrollbar-thumb:hover { background: var(--ink-3); }
+
+    .shell {
+      position: relative;
+      z-index: 1;
+      width: 100vw;
+      height: 100vh;
+      padding: clamp(9px, 2vh, 14px) clamp(12px, 1.4vw, 20px);
+      display: flex;
+      flex-direction: column;
+      gap: clamp(8px, 1.7vh, 12px);
+      zoom: var(--ui-scale);
+    }
+
+    /* Top Bar */
+    .topbar {
+      position: relative;
+      height: 34px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+
+    .pill-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 3.5px 6px;
+      border-radius: 999px;
+      background: var(--glass);
+      backdrop-filter: blur(32px) saturate(195%);
+      -webkit-backdrop-filter: blur(32px) saturate(195%);
+      border: 1px solid var(--rim);
+      box-shadow: var(--shadow-pill);
+    }
+
+    .live-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 3px 10px 3px 9px;
+      border-radius: 999px;
+      background: var(--glass-hi);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ink-3);
+      position: relative;
+      flex-shrink: 0;
+    }
+    .dot.working { background: var(--blue); box-shadow: 0 0 10px var(--blue); }
+    .dot.working::after {
+      content: "";
+      position: absolute;
+      inset: -4px;
+      border-radius: 50%;
+      border: 1.5px solid var(--blue);
+      animation: ringPulse 1.4s cubic-bezier(0, 0, 0.2, 1) infinite;
+    }
+    .dot.waiting { background: var(--amber); box-shadow: 0 0 12px var(--amber); }
+    .dot.waiting::after {
+      content: "";
+      position: absolute;
+      inset: -4px;
+      border-radius: 50%;
+      border: 1.5px solid var(--amber);
+      animation: ringPulse 0.9s ease-out infinite;
+    }
+    .dot.done { background: var(--green); box-shadow: 0 0 10px var(--green); }
+
+    @keyframes ringPulse {
+      0% { transform: scale(0.8); opacity: 0.9; }
+      100% { transform: scale(2.2); opacity: 0; }
+    }
+
+    .clock {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--ink-2);
+      padding: 0 4px;
+    }
+
+    .sys-chip {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ink-2);
+      padding: 2.5px 8px;
+      border-radius: 999px;
+      background: var(--pill-soft);
+    }
+
+    .seg-wrap {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%);
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--glass);
+      backdrop-filter: blur(32px) saturate(195%);
+      -webkit-backdrop-filter: blur(32px) saturate(195%);
+      border: 1px solid var(--rim);
+      box-shadow: var(--shadow-pill);
+      gap: 2px;
+    }
+
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-2);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 15px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .seg-btn.active {
+      background: var(--glass-hi);
+      color: var(--ink-1);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+    }
+
+    .ctrl-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-2);
+      height: 25px;
+      padding: 0 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .ctrl-btn:hover { background: var(--glass-hi); color: var(--ink-1); }
+
+    /* Stage Grid */
+    .stage {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      gap: 12px;
+    }
+    .stage.mode-hud { grid-template-columns: 28fr 36fr 36fr; }
+    .stage.mode-pixel { grid-template-columns: 62fr 38fr; }
+
+    /* Card */
+    .card {
+      background: var(--glass);
+      backdrop-filter: blur(34px) saturate(195%);
+      -webkit-backdrop-filter: blur(34px) saturate(195%);
+      border: 1px solid var(--rim);
+      outline: 0.5px solid var(--rim-outer);
+      border-radius: var(--card-radius);
+      box-shadow: var(--shadow-card);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* Cyber HUD corner brackets */
+    body.theme-cyber .card::after {
+      content: "";
+      position: absolute;
+      inset: 5px;
+      border-radius: 10px;
+      pointer-events: none;
+      background:
+        linear-gradient(to right, var(--blue) 10px, transparent 10px) 0 0,
+        linear-gradient(to bottom, var(--blue) 10px, transparent 10px) 0 0,
+        linear-gradient(to left, var(--blue) 10px, transparent 10px) 100% 0,
+        linear-gradient(to bottom, var(--blue) 10px, transparent 10px) 100% 0,
+        linear-gradient(to right, var(--blue) 10px, transparent 10px) 0 100%,
+        linear-gradient(to top, var(--blue) 10px, transparent 10px) 0 100%,
+        linear-gradient(to left, var(--blue) 10px, transparent 10px) 100% 100%,
+        linear-gradient(to top, var(--blue) 10px, transparent 10px) 100% 100%;
+      background-repeat: no-repeat;
+      background-size: 10px 1.5px, 1.5px 10px;
+      opacity: 0.55;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 9px;
+      flex-shrink: 0;
+      gap: 6px;
+    }
+
+    .card-kicker {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-2);
+      letter-spacing: 0.02em;
+    }
+    body.theme-cyber .card-kicker {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      text-transform: uppercase;
+      font-size: 11px;
+      color: var(--blue);
+    }
+
+    .card-chip {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2.5px 9px;
+      border-radius: 999px;
+      background: var(--pill-soft);
+      color: var(--ink-2);
+    }
+
+    /* === REDESIGNED LEFT CARD: Bento Metrics (Zero Ugly Circles!) === */
+    .bento-col {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .hero-tile {
+      padding: 10px 12px;
+      border-radius: 14px;
+      background: var(--glass-hi);
+      border: 1px solid var(--rim);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1.1;
+      min-height: 0;
+      justify-content: space-between;
+    }
+
+    .hero-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .hero-label { font-size: 10.5px; font-weight: 700; color: var(--ink-3); }
+    .hero-pill {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--pill-soft);
+      color: var(--ink-2);
+    }
+
+    .hero-val-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .hero-num {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: clamp(22px, 2.3vw, 30px);
+      font-weight: 800;
+      letter-spacing: -0.04em;
+      line-height: 1;
+      text-shadow: 0 0 14px var(--accent-glow);
+    }
+    .hero-rate {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--blue);
+    }
+
+    .spark-row {
+      display: flex;
+      align-items: flex-end;
+      gap: 3px;
+      height: 24px;
+    }
+    .spark-bar {
+      flex: 1;
+      border-radius: 3px;
+      background: linear-gradient(180deg, var(--blue), var(--indigo));
+      min-height: 3px;
+      transition: height 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    /* Sleek Apple Battery-style Codex Quota Tile */
+    .quota-tile {
+      padding: 9px 12px;
+      border-radius: 14px;
+      background: var(--glass-hi);
+      border: 1px solid var(--rim);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .quota-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .quota-top .hero-label {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .quota-pct {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 16px;
+      font-weight: 800;
+      color: var(--teal);
+      text-shadow: 0 0 12px var(--accent-glow);
+      flex-shrink: 0;
+    }
+    .quota-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 9.5px;
+      font-weight: 600;
+      color: var(--ink-3);
+      white-space: nowrap;
+    }
+    .quota-bar-track {
+      height: 10px;
+      border-radius: 999px;
+      background: var(--track);
+      position: relative;
+      overflow: hidden;
+    }
+    .quota-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--teal), var(--green));
+      transition: width 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+      position: relative;
+    }
+    body.theme-cyber .quota-bar-fill {
+      box-shadow: 0 0 12px var(--teal);
+    }
+    .quota-ticks {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      justify-content: space-evenly;
+      pointer-events: none;
+    }
+    .quota-ticks span {
+      width: 1px;
+      height: 100%;
+      background: rgba(255, 255, 255, 0.25);
+    }
+
+    /* 4-Engine Breakdown */
+    .eng-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .eng-mini {
+      padding: 6px 9px;
+      border-radius: 11px;
+      background: var(--glass-lo);
+      border: 1px solid var(--hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      cursor: pointer;
+      transition: transform 0.14s ease, border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+    }
+    .eng-mini:hover {
+      background: var(--glass-hi);
+      transform: translateY(-1px);
+    }
+    .eng-mini.active {
+      background: var(--glass-hi);
+      border-color: var(--blue);
+      box-shadow: 0 4px 14px -4px rgba(0, 122, 255, 0.35);
+    }
+    .eng-mini.active[data-eng="antigravity"] { border-color: var(--indigo); box-shadow: 0 4px 14px -4px rgba(88, 86, 214, 0.4); }
+    .eng-mini.active[data-eng="codex"] { border-color: var(--teal); box-shadow: 0 4px 14px -4px rgba(12, 166, 156, 0.4); }
+    .eng-mini.active[data-eng="claude"] { border-color: var(--coral); box-shadow: 0 4px 14px -4px rgba(255, 77, 79, 0.4); }
+    .eng-mini.active[data-eng="grok"] { border-color: var(--grok); box-shadow: 0 4px 14px -4px rgba(147, 51, 234, 0.4); }
+    .eng-mini.active[data-eng="deepseek"] { border-color: var(--deepseek); box-shadow: 0 4px 14px -4px rgba(77, 107, 254, 0.45); }
+    .eng-mini-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+    }
+    .eng-name { font-weight: 700; color: var(--ink-2); display: flex; align-items: center; gap: 5px; }
+    .eng-dot { width: 6.5px; height: 6.5px; border-radius: 50%; flex-shrink: 0; }
+    .eng-val {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+      color: var(--ink-1);
+    }
+    .eng-track { height: 4px; border-radius: 999px; background: var(--track); overflow: hidden; }
+    .eng-fill { height: 100%; border-radius: 999px; transition: width 0.6s ease; }
+
+    /* === CENTER CARD: Wave + Scrollable Multi-Task Stack === */
+    .filter-pills {
+      display: inline-flex;
+      gap: 4px;
+    }
+    .f-pill {
+      border: none;
+      background: var(--pill-soft);
+      color: var(--ink-2);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2.5px 8px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .f-pill.active {
+      background: var(--blue);
+      color: #fff;
+    }
+    body.theme-cyber .f-pill.active { color: #03060e; }
+
+    .wave-card {
+      height: clamp(54px, 13.5vh, 78px);
+      border-radius: 13px;
+      background: var(--glass-lo);
+      border: 1px solid var(--rim);
+      position: relative;
+      overflow: hidden;
+      flex-shrink: 0;
+      margin-bottom: 8px;
+    }
+    #waveCanvas { width: 100%; height: 100%; display: block; }
+    .wave-hud {
+      position: absolute;
+      top: 6px;
+      left: 8px;
+      right: 8px;
+      display: flex;
+      justify-content: space-between;
+      pointer-events: none;
+    }
+    .wave-pill {
+      font-size: 9.5px;
+      font-weight: 700;
+      color: var(--ink-2);
+      background: var(--glass-hi);
+      padding: 1.5px 7px;
+      border-radius: 999px;
+    }
+
+    .sess-stack {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-right: 3px;
+    }
+
+    .sess-card {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 9px;
+      padding: 7px 11px;
+      border-radius: 13px;
+      background: var(--glass-hi);
+      border: 1px solid var(--rim);
+      position: relative;
+      overflow: hidden;
+    }
+    .sess-card::before {
+      content: "";
+      position: absolute;
+      left: 0; top: 0; bottom: 0; width: 3px;
+      background: var(--ink-3);
+      opacity: 0.35;
+    }
+    .sess-card.is-working::before { background: linear-gradient(180deg, var(--blue), var(--indigo)); opacity: 1; }
+    .sess-card.is-waiting::before { background: var(--amber); opacity: 1; }
+    .sess-card.is-done::before { background: var(--green); opacity: 1; }
+
+    .sess-main { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+    .eng-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      color: #fff;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.16);
+    }
+    .eng-icon.antigravity { background: linear-gradient(135deg, #4285f4 0%, #7b61ff 55%, #d96570 100%); }
+    .eng-icon.codex { background: linear-gradient(135deg, #10a37f 0%, #0d7a5f 100%); }
+    .eng-icon.claude { background: linear-gradient(135deg, #e07a5f 0%, #c15f3c 100%); }
+    .eng-icon.grok { background: linear-gradient(135deg, #18181b 0%, #3b1d5e 100%); border: 1px solid rgba(255,255,255,0.22); }
+    .eng-icon.deepseek { background: linear-gradient(135deg, #4d6bfe 0%, #2544d8 100%); }
+
+    .sess-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1.5px; }
+    .sess-title {
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sess-action {
+      font-size: 10.5px;
+      color: var(--ink-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sess-sub {
+      font-size: 9.5px;
+      color: var(--ink-3);
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .state-tag {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2.5px 8px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+    .state-tag.working { background: rgba(0, 122, 255, 0.16); color: var(--blue); }
+    .state-tag.waiting { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
+    .state-tag.done { background: rgba(29, 185, 84, 0.16); color: var(--green); }
+    .state-tag.idle { background: var(--pill-soft); color: var(--ink-3); }
+
+    /* === RIGHT CARD: Scrollable Live Subtitles === */
+    .feed-stack {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 5.5px;
+      padding-right: 3px;
+    }
+
+    .feed-row {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6.5px 9px;
+      border-radius: 10px;
+      background: var(--glass-lo);
+      border: 0.5px solid transparent;
+    }
+    .feed-row:first-child {
+      background: var(--glass-hi);
+      border-color: var(--rim);
+    }
+
+    .feed-tag {
+      font-size: 9px;
+      font-weight: 800;
+      padding: 2px 5.5px;
+      border-radius: 5px;
+      color: #fff;
+      flex-shrink: 0;
+    }
+    .feed-tag.antigravity { background: linear-gradient(135deg, #5856d6, #007aff); }
+    .feed-tag.codex { background: linear-gradient(135deg, #0ca69c, #1db954); }
+    .feed-tag.claude { background: linear-gradient(135deg, #ff7e5f, #ff4d4f); }
+    .feed-tag.grok { background: linear-gradient(135deg, #a855f7, #ec4899); }
+    .feed-tag.deepseek { background: linear-gradient(135deg, #4d6bfe, #2544d8); }
+
+    .feed-time {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 9.5px;
+      font-weight: 600;
+      color: var(--ink-3);
+      flex-shrink: 0;
+    }
+
+    .feed-msg {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ink-1);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex: 1;
+      min-width: 0;
+    }
+
+    /* Skin 2: Pixel Studio */
+    .pixel-stage-box {
+      flex: 1;
+      min-height: 0;
+      border-radius: 14px;
+      overflow: hidden;
+      position: relative;
+      border: 1px solid var(--rim);
+    }
+    #pixelCanvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+
+    .desk-badges {
+      position: absolute;
+      left: 5%;
+      right: 5%;
+      bottom: 8px;
+      display: flex;
+      justify-content: space-around;
+      gap: 6px;
+      pointer-events: none;
+    }
+    .desk-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3.5px 10px;
+      border-radius: 999px;
+      background: var(--glass-hi);
+      backdrop-filter: blur(20px);
+      border: 1px solid var(--rim);
+      font-size: 10.5px;
+      font-weight: 700;
+      max-width: 24%;
+    }
+    .desk-pill-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .mini-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 7px;
+      margin-bottom: 8px;
+      flex-shrink: 0;
+    }
+    .mini-tile {
+      padding: 7px 10px;
+      border-radius: 12px;
+      background: var(--glass-hi);
+      border: 1px solid var(--rim);
+    }
+    .mini-k { font-size: 10px; color: var(--ink-3); font-weight: 700; }
+    .mini-v {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 15px;
+      font-weight: 800;
+      margin-top: 2px;
+    }
+
+    /* Dynamic Island Toast */
+    .island {
+      position: fixed;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-86px) scale(0.92);
+      z-index: 60;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 18px;
+      border-radius: 999px;
+      background: rgba(10, 14, 24, 0.92);
+      color: #fff;
+      border: 1px solid var(--rim);
+      backdrop-filter: blur(28px);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.4);
+      font-size: 12.5px;
+      font-weight: 600;
+      transition: transform 0.48s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.35s ease;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .island.show { transform: translateX(-50%) translateY(0) scale(1); opacity: 1; }
+
+    /* Settings Drawer */
+    .drawer-mask {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(6, 10, 20, 0.34);
+      backdrop-filter: blur(6px);
+      display: flex;
+      justify-content: flex-end;
+      padding: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.22s ease;
+    }
+    .drawer-mask.open { opacity: 1; pointer-events: auto; }
+
+    .drawer {
+      width: 355px;
+      max-width: 92vw;
+      height: 100%;
+      border-radius: 20px;
+      background: var(--glass-hi);
+      backdrop-filter: blur(36px) saturate(200%);
+      border: 1px solid var(--rim);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+      padding: 15px 17px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transform: translateX(24px);
+      transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+      overflow-y: auto;
+    }
+    .drawer-mask.open .drawer { transform: translateX(0); }
+
+    .drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--hairline);
+    }
+    .drawer-title { font-size: 14px; font-weight: 700; }
+    .close-btn {
+      width: 26px; height: 26px; border-radius: 50%; border: none;
+      background: var(--pill-soft); color: var(--ink-1); font-size: 13px; font-weight: 700; cursor: pointer;
+    }
+
+    .set-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 11px;
+      border-radius: 13px;
+      background: var(--glass-lo);
+      border: 0.5px solid var(--hairline);
+    }
+    .set-label { font-size: 12px; font-weight: 700; }
+    .set-desc { font-size: 10px; color: var(--ink-3); margin-top: 2px; }
+
+    .switch { position: relative; width: 40px; height: 22px; flex-shrink: 0; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute; inset: 0; border-radius: 999px; background: var(--track); cursor: pointer;
+      transition: background 0.22s ease;
+    }
+    .slider::before {
+      content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px;
+      border-radius: 50%; background: #fff; box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25);
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .switch input:checked + .slider { background: var(--green); }
+    .switch input:checked + .slider::before { transform: translateX(18px); }
+
+    .choice-pills { display: flex; gap: 4px; }
+    .choice-btn {
+      border: 1px solid var(--hairline);
+      background: var(--glass);
+      color: var(--ink-2);
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 3.5px 8px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .choice-btn.active { background: var(--blue); color: #fff; border-color: var(--blue); }
+    body.theme-cyber .choice-btn.active { color: #03060e; }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="backdrop"></div>
+  <div class="cyber-grid"></div>
+  <div class="aurora aurora-a"></div>
+  <div class="aurora aurora-b"></div>
+  <div class="aurora aurora-c"></div>
+
+  <div id="island" class="island">
+    <span id="islandDot" class="dot done"></span>
+    <span id="islandText">任务执行完成</span>
+  </div>
+
+  <!-- Settings Drawer -->
+  <div id="drawerMask" class="drawer-mask" onclick="if(event.target===this) closeSettings()">
+    <div class="drawer">
+      <div class="drawer-head">
+        <span class="drawer-title">⚙️ AI Cockpit 设置</span>
+        <button class="close-btn" onclick="closeSettings()">✕</button>
+      </div>
+
+      <div class="set-row">
+        <div>
+          <div class="set-label">视觉风格</div>
+          <div class="set-desc">浅色玻璃 / 深色极光 / AI 赛博</div>
+        </div>
+        <div class="choice-pills">
+          <button class="choice-btn" data-theme="light" onclick="setTheme('light')">浅色</button>
+          <button class="choice-btn" data-theme="dark" onclick="setTheme('dark')">深色</button>
+          <button class="choice-btn" data-theme="cyber" onclick="setTheme('cyber')">AI 赛博</button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <div>
+          <div class="set-label">开机自动启动</div>
+          <div class="set-desc">登录 macOS 自动在副屏启动驾驶舱</div>
+        </div>
+        <label class="switch">
+          <input id="optAutoStart" type="checkbox" onchange="onToggleAutoStart(this.checked)" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="set-row">
+        <div>
+          <div class="set-label">真全屏覆盖系统菜单栏</div>
+          <div class="set-desc">避免副屏顶部菜单栏压住切换按钮</div>
+        </div>
+        <label class="switch">
+          <input id="optCoverMenu" type="checkbox" checked onchange="onToggleCoverMenu(this.checked)" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="set-row">
+        <div>
+          <div class="set-label">完成 / 等待提示音</div>
+          <div class="set-desc">任务结束或需要确认时播放提示音</div>
+        </div>
+        <label class="switch">
+          <input id="optSound" type="checkbox" checked onchange="setSound(this.checked)" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="set-row">
+        <div>
+          <div class="set-label">界面缩放比例</div>
+          <div class="set-desc">微调 1280×480 / 1920×720 密度</div>
+        </div>
+        <div class="choice-pills">
+          <button class="choice-btn" data-scale="0.92" onclick="setScale(0.92)">92%</button>
+          <button class="choice-btn" data-scale="1" onclick="setScale(1)">100%</button>
+          <button class="choice-btn" data-scale="1.08" onclick="setScale(1.08)">108%</button>
+        </div>
+      </div>
+
+      <div class="set-row" style="flex-direction:column;align-items:stretch;gap:7px;">
+        <div>
+          <div class="set-label">算力栏展示引擎（最多 4 个）</div>
+          <div class="set-desc">点击勾选要在左侧 2×2 宫格展示的 AI 工具</div>
+        </div>
+        <div id="engPicker" class="choice-pills" style="flex-wrap:wrap;">
+          <button class="choice-btn" data-pick="antigravity" onclick="toggleVisibleEngine('antigravity')">AGY</button>
+          <button class="choice-btn" data-pick="codex" onclick="toggleVisibleEngine('codex')">Codex</button>
+          <button class="choice-btn" data-pick="claude" onclick="toggleVisibleEngine('claude')">Claude</button>
+          <button class="choice-btn" data-pick="grok" onclick="toggleVisibleEngine('grok')">Grok</button>
+          <button class="choice-btn" data-pick="deepseek" onclick="toggleVisibleEngine('deepseek')">DeepSeek</button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <div>
+          <div class="set-label">自定义预算上限（M Token）</div>
+          <div class="set-desc">AGY周 / Claude周 / Grok月 / DeepSeek周</div>
+        </div>
+        <div class="choice-pills" style="align-items:center;">
+          <input id="capAgy" type="number" min="1" max="999" value="5" onchange="saveCaps()" style="width:38px;padding:3px 4px;border-radius:7px;border:1px solid var(--hairline);background:var(--glass);color:var(--ink-1);font-size:10.5px;font-weight:700;text-align:center;" title="AGY 周上限(M)" />
+          <input id="capClaude" type="number" min="1" max="999" value="5" onchange="saveCaps()" style="width:38px;padding:3px 4px;border-radius:7px;border:1px solid var(--hairline);background:var(--glass);color:var(--ink-1);font-size:10.5px;font-weight:700;text-align:center;" title="Claude 周上限(M)" />
+          <input id="capGrok" type="number" min="1" max="999" value="10" onchange="saveCaps()" style="width:38px;padding:3px 4px;border-radius:7px;border:1px solid var(--hairline);background:var(--glass);color:var(--ink-1);font-size:10.5px;font-weight:700;text-align:center;" title="Grok 月上限(M)" />
+          <input id="capDeepSeek" type="number" min="1" max="999" value="5" onchange="saveCaps()" style="width:38px;padding:3px 4px;border-radius:7px;border:1px solid var(--hairline);background:var(--glass);color:var(--ink-1);font-size:10.5px;font-weight:700;text-align:center;" title="DeepSeek 周上限(M)" />
+        </div>
+      </div>
+
+      <div class="set-row">
+        <div>
+          <div class="set-label">版本与自动更新 · <span id="verLabel">v1.0.1</span></div>
+          <div id="updateStatus" class="set-desc">GitHub: Luca-su02/ai-cockpit</div>
+        </div>
+        <div class="choice-pills">
+          <button id="btnCheckUpd" class="choice-btn" onclick="checkForUpdates(true)">检查更新</button>
+          <button id="btnDoUpd" class="choice-btn active hidden" onclick="downloadUpdate()">下载新版</button>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:8px;margin-top:auto;">
+        <button class="ctrl-btn" style="flex:1;justify-content:center;background:var(--pill-soft);height:30px;" onclick="nativeAction('snapSecondary');closeSettings()">贴合副屏</button>
+        <button class="ctrl-btn" style="flex:1;justify-content:center;background:var(--pill-soft);height:30px;" onclick="testAlert()">✨ 试听</button>
+        <button class="ctrl-btn" style="flex:1;justify-content:center;background:rgba(255,77,79,0.14);color:var(--coral);height:30px;" onclick="quitApp()">退出</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="shell">
+    <header class="topbar">
+      <div class="pill-group">
+        <div class="live-badge">
+          <span id="globalDot" class="dot"></span>
+          <span id="globalLabel">连接中</span>
+        </div>
+        <span id="clock" class="clock">--:--:--</span>
+        <span id="sysChip" class="sys-chip">CPU --% · MEM --%</span>
+      </div>
+
+      <div class="seg-wrap">
+        <button id="btnHud" class="seg-btn active" onclick="setSkin('hud')">HUD 驾驶舱</button>
+        <button id="btnPixel" class="seg-btn" onclick="setSkin('pixel')">像素工位</button>
+      </div>
+
+      <div class="pill-group">
+        <button id="btnThemeCycle" class="ctrl-btn" onclick="cycleTheme()">🎨 浅色</button>
+        <button id="btnSettings" class="ctrl-btn" onclick="openSettings()">⚙️ 设置<span id="updDot" class="dot working hidden" style="width:6px;height:6px;margin-left:2px;"></span></button>
+      </div>
+    </header>
+
+    <!-- SKIN 1: HUD COCKPIT -->
+    <main id="hudStage" class="stage mode-hud">
+      <!-- Left Card: Redesigned Bento Telemetry -->
+      <section class="card">
+        <div class="card-head">
+          <span class="card-kicker">算力与配额</span>
+          <span id="burnChip" class="card-chip">0 tok/m</span>
+        </div>
+
+        <div class="bento-col">
+          <!-- Hero Today Token + Sparkline -->
+          <div class="hero-tile">
+            <div class="hero-top">
+              <span class="hero-label">今日新耗 TOKEN</span>
+              <span id="cacheVal" class="hero-pill">缓存 0</span>
+            </div>
+            <div class="hero-val-row">
+              <span id="todayVal" class="hero-num">0</span>
+              <span id="heroRate" class="hero-rate">⚡ 0/m</span>
+            </div>
+            <div id="sparkRow" class="spark-row"></div>
+          </div>
+
+          <!-- Interactive Engine Quota / Usage Bar -->
+          <div class="quota-tile">
+            <div class="quota-top">
+              <span id="quotaTitle" class="hero-label">CODEX 官方周配额</span>
+              <span id="quotaVal" class="quota-pct">--%</span>
+            </div>
+            <div class="quota-bar-track">
+              <div id="quotaFill" class="quota-bar-fill" style="width:0%"></div>
+              <div class="quota-ticks"><span></span><span></span><span></span></div>
+            </div>
+            <div class="quota-foot">
+              <span id="quotaUsed">等待数据</span>
+              <span id="quotaReset">--</span>
+            </div>
+          </div>
+
+          <!-- Dynamic 4-Engine Interactive Grid (configurable in Settings!) -->
+          <div id="engGrid" class="eng-grid"></div>
+        </div>
+      </section>
+
+      <!-- Center Card: Wave + Scrollable Multi-Task List -->
+      <section class="card">
+        <div class="card-head">
+          <span class="card-kicker">AI 心跳与任务队列</span>
+          <div class="filter-pills">
+            <button id="fAll" class="f-pill active" onclick="setTaskFilter('all')">全部 0</button>
+            <button id="fWork" class="f-pill" onclick="setTaskFilter('working')">运行中 0</button>
+          </div>
+        </div>
+
+        <div class="wave-card">
+          <canvas id="waveCanvas"></canvas>
+          <div class="wave-hud">
+            <span id="waveTag" class="wave-pill">平滑待机</span>
+            <span id="waveMode" class="wave-pill">CALM</span>
+          </div>
+        </div>
+
+        <div id="sessStack" class="sess-stack scroll-area"></div>
+      </section>
+
+      <!-- Right Card: Scrollable Live Subtitles -->
+      <section class="card">
+        <div class="card-head">
+          <span class="card-kicker">实时输出字幕</span>
+          <span class="card-chip">LIVE · 可滚动</span>
+        </div>
+        <div id="feedStack" class="feed-stack scroll-area"></div>
+      </section>
+    </main>
+
+    <!-- SKIN 2: PIXEL STUDIO -->
+    <main id="pixelStage" class="stage mode-pixel hidden">
+      <section class="card">
+        <div class="card-head">
+          <span class="card-kicker">像素咖啡工作室 · 实时监工</span>
+          <span id="pxStatusChip" class="card-chip">0 位 AI 正在编码</span>
+        </div>
+        <div class="pixel-stage-box">
+          <canvas id="pixelCanvas"></canvas>
+          <div id="deskBadges" class="desk-badges"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="card-kicker">实时消耗与字幕</span>
+          <span id="pxBurnChip" class="card-chip">0 tok/m</span>
+        </div>
+        <div class="mini-grid">
+          <div class="mini-tile">
+            <div class="mini-k">今日新耗</div>
+            <div id="pxToday" class="mini-v">0</div>
+          </div>
+          <div class="mini-tile">
+            <div class="mini-k">Codex 周额</div>
+            <div id="pxQuota" class="mini-v">--%</div>
+          </div>
+          <div class="mini-tile">
+            <div class="mini-k">活跃任务</div>
+            <div id="pxActive" class="mini-v">0</div>
+          </div>
+        </div>
+        <div id="pxFeedStack" class="feed-stack scroll-area"></div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const APP_VERSION = '1.0.1';
+    const GITHUB_REPO = 'Luca-su02/ai-cockpit';
+    let latestRelease = null;
+    let state = null;
+    let currentSkin = localStorage.getItem('ai_hud_skin') || 'hud';
+    let currentTheme = localStorage.getItem('ai_hud_theme') || 'light';
+    let selectedEngine = localStorage.getItem('ai_hud_selected_eng') || 'codex';
+    let visibleEngines = (() => {
+      try {
+        const arr = JSON.parse(localStorage.getItem('ai_hud_visible_engs') || '');
+        if (Array.isArray(arr) && arr.length > 0 && arr.length <= 4) return arr;
+      } catch {}
+      return ['antigravity', 'codex', 'claude', 'grok'];
+    })();
+    let budgetCaps = (() => {
+      try { return JSON.parse(localStorage.getItem('ai_hud_caps') || '') || { antigravity: 5, claude: 5, grok: 10, deepseek: 5 }; }
+      catch { return { antigravity: 5, claude: 5, grok: 10, deepseek: 5 }; }
+    })();
+    let taskFilter = 'all';
+    let soundEnabled = localStorage.getItem('ai_hud_sound') !== 'off';
+    let coverMenuBar = localStorage.getItem('ai_hud_cover_menu') !== '0';
+    let uiScale = Number(localStorage.getItem('ai_hud_scale') || '1');
+    const seenAlerts = new Set();
+    let islandTimer = null;
+
+    const ENG_DEF = {
+      antigravity: { short: 'AGY', color: 'var(--indigo)', label: 'AGY 本周配额 (估)', cycle: 'week', grad: 'linear-gradient(90deg,#5856d6,#007aff)' },
+      codex:       { short: 'Codex', color: 'var(--teal)', label: 'CODEX 官方周配额', cycle: 'codex', grad: 'linear-gradient(90deg,var(--teal),var(--green))' },
+      claude:      { short: 'Claude', color: 'var(--coral)', label: 'CLAUDE 本周配额 (估)', cycle: 'week', grad: 'linear-gradient(90deg,#ff7e5f,#ff4d4f)' },
+      grok:        { short: 'Grok', color: 'var(--grok)', label: 'GROK 本月配额 (估)', cycle: 'month', grad: 'linear-gradient(90deg,#a855f7,#ec4899)' },
+      deepseek:    { short: 'DeepSeek', color: 'var(--deepseek)', label: 'DEEPSEEK 本周配额 (估)', cycle: 'week', grad: 'linear-gradient(90deg,#4d6bfe,#22d3ee)' }
+    };
+
+    const ICONS = {
+      antigravity: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 2.5C12.7 7.6 16.4 11.3 21.5 12C16.4 12.7 12.7 16.4 12 21.5C11.3 16.4 7.6 12.7 2.5 12C7.6 11.3 11.3 7.6 12 2.5Z" fill="#fff"/><circle cx="18.2" cy="5.8" r="1.4" fill="#fff" opacity="0.85"/></svg>`,
+      codex: `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M22.28 9.82a5.98 5.98 0 0 0-.52-4.91 6.05 6.05 0 0 0-6.51-2.9A6.07 6.07 0 0 0 4.98 4.18a5.98 5.98 0 0 0-4 2.9 6.05 6.05 0 0 0 .74 7.1 5.98 5.98 0 0 0 .51 4.91 6.05 6.05 0 0 0 6.51 2.9A5.98 5.98 0 0 0 13.26 24a6.06 6.06 0 0 0 5.77-4.21 5.99 5.99 0 0 0 4-2.9 6.06 6.06 0 0 0-.75-7.07zM13.26 22.43a4.48 4.48 0 0 1-2.88-1.04l.14-.08 4.78-2.76a.8.8 0 0 0 .39-.68v-6.74l2.02 1.17a.07.07 0 0 1 .04.05v5.58a4.5 4.5 0 0 1-4.49 4.5zM3.6 18.3a4.47 4.47 0 0 1-.54-3.01l.14.09 4.78 2.76a.77.77 0 0 0 .78 0l5.84-3.37v2.33a.08.08 0 0 1-.03.06l-4.84 2.79a4.5 4.5 0 0 1-6.13-1.65zM2.34 7.9a4.49 4.49 0 0 1 2.37-1.97V11.6a.77.77 0 0 0 .39.68l5.81 3.35-2.02 1.17a.08.08 0 0 1-.07 0L4 14.01a4.5 4.5 0 0 1-1.66-6.11zm16.6 3.86-5.84-3.37 2.02-1.16a.08.08 0 0 1 .07 0l4.83 2.79a4.49 4.49 0 0 1-.68 8.1v-5.68a.79.79 0 0 0-.4-.68zm2.01-3.02-.14-.09-4.77-2.78a.78.78 0 0 0-.79 0L9.41 9.23V6.9a.07.07 0 0 1 .03-.06l4.83-2.79a4.5 4.5 0 0 1 6.68 4.66zM8.31 12.86l-2.02-1.16a.08.08 0 0 1-.04-.06V6.07a4.5 4.5 0 0 1 7.38-3.45l-.14.08-4.78 2.76a.8.8 0 0 0-.39.68zm1.1-2.37 2.6-1.5 2.6 1.5v3l-2.6 1.5-2.6-1.5z"/></svg>`,
+      claude: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round"><path d="M12 2.5v5.5M12 16v5.5M2.5 12H8M16 12h5.5M5.3 5.3l3.9 3.9M14.8 14.8l3.9 3.9M18.7 5.3l-3.9 3.9M9.2 14.8l-3.9 3.9M7.2 3.7l2.2 4.8M14.6 15.5l2.2 4.8M3.7 16.8l4.8-2.2M15.5 9.4l4.8-2.2"/></svg>`,
+      grok: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.5 5.5A8.5 8.5 0 1 0 20.5 12h-7"/><path d="M4.5 19.5L19.5 4.5"/></svg>`,
+      deepseek: `<svg width="16" height="16" viewBox="0 0 24 24" fill="#fff"><path d="M20.8 12.3c-.6-.2-1.5-.1-2.2.3-.5-2.3-2.5-4.1-5.1-4.3-1.4-.1-2.7.3-3.8 1-.6-.8-1.6-1.4-2.7-1.6-.4-.1-.7.3-.5.7.4.8.5 1.7.3 2.5-.9.9-1.5 2.1-1.6 3.5-.1 2.7 2.2 4.9 5.5 5.1 3.7.2 6.8-1.7 7.8-4.5.9-.3 1.9-.9 2.5-1.7.3-.4.1-.9-.2-1zm-9.3 2.5c-.6 0-1-.4-1-1s.4-1 1-1 1 .4 1 1-.4 1-1 1z"/></svg>`
+    };
+
+    function nativeAction(action, value) {
+      try { window.webkit?.messageHandlers?.cockpit?.postMessage({ action, value }); } catch {}
+    }
+
+    function fmtNum(n) {
+      if (!n || n <= 0) return '0';
+      if (n >= 1e9) return (n / 1e9).toFixed(1) + 'B';
+      if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+      if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+      return String(Math.round(n));
+    }
+    function fmtTime(ms) { return new Date(ms).toTimeString().slice(0, 8); }
+    function fmtAgo(ms) {
+      const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+      if (s < 5) return '刚刚';
+      if (s < 60) return `${s}s前`;
+      const m = Math.floor(s / 60);
+      return m < 60 ? `${m}m前` : `${Math.floor(m / 60)}h前`;
+    }
+    function fmtReset(ms) {
+      if (!ms) return '周配额';
+      const h = Math.max(0, Math.round((ms - Date.now()) / 3600000));
+      return h >= 24 ? `${Math.round(h / 24)}天后重置` : `${h}h后重置`;
+    }
+    function statusZh(st) {
+      return st === 'working' ? '运行中' : st === 'waiting' ? '等确认' : st === 'done' ? '已完成' : '待机';
+    }
+    function engShort(e) {
+      return e === 'antigravity' ? 'AGY' : e === 'codex' ? 'CDX' : e === 'claude' ? 'CLD' : e === 'grok' ? 'GRK' : 'DSH';
+    }
+    function esc(str) {
+      return String(str || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function playChime(type = 'done') {
+      if (!soundEnabled) return;
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const now = ctx.currentTime;
+        const notes = type === 'waiting' ? [659.25, 493.88] : [523.25, 659.25, 783.99];
+        notes.forEach((f, i) => {
+          const osc = ctx.createOscillator();
+          const g = ctx.createGain();
+          osc.type = currentTheme === 'cyber' ? 'triangle' : 'sine';
+          osc.frequency.setValueAtTime(f, now + i * 0.11);
+          g.gain.setValueAtTime(0.001, now + i * 0.11);
+          g.gain.exponentialRampToValueAtTime(0.09, now + i * 0.11 + 0.02);
+          g.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.11 + 0.36);
+          osc.connect(g);
+          g.connect(ctx.destination);
+          osc.start(now + i * 0.11);
+          osc.stop(now + i * 0.11 + 0.38);
+        });
+      } catch {}
+    }
+
+    function showIsland(text, type = 'done') {
+      const el = document.getElementById('island');
+      document.getElementById('islandDot').className = `dot ${type}`;
+      document.getElementById('islandText').textContent = text;
+      el.classList.add('show');
+      clearTimeout(islandTimer);
+      islandTimer = setTimeout(() => el.classList.remove('show'), 4000);
+    }
+
+    function setSkin(skin) {
+      currentSkin = skin;
+      localStorage.setItem('ai_hud_skin', skin);
+      document.getElementById('hudStage').classList.toggle('hidden', skin !== 'hud');
+      document.getElementById('pixelStage').classList.toggle('hidden', skin !== 'pixel');
+      document.getElementById('btnHud').classList.toggle('active', skin === 'hud');
+      document.getElementById('btnPixel').classList.toggle('active', skin === 'pixel');
+      setTimeout(() => { resizeWave(); resizePixel(); }, 25);
+    }
+
+    function setTheme(theme) {
+      currentTheme = ['light', 'dark', 'cyber'].includes(theme) ? theme : 'light';
+      localStorage.setItem('ai_hud_theme', currentTheme);
+      document.body.classList.remove('theme-dark', 'theme-cyber');
+      if (currentTheme === 'dark') document.body.classList.add('theme-dark');
+      if (currentTheme === 'cyber') document.body.classList.add('theme-cyber');
+      const labels = { light: '☀️ 浅色', dark: '🌙 深色', cyber: '⚡ AI 赛博' };
+      document.getElementById('btnThemeCycle').textContent = labels[currentTheme];
+      document.querySelectorAll('[data-theme]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.theme === currentTheme);
+      });
+    }
+
+    function cycleTheme() {
+      const order = ['light', 'dark', 'cyber'];
+      const next = order[(order.indexOf(currentTheme) + 1) % order.length];
+      setTheme(next);
+    }
+
+    function setTaskFilter(f) {
+      taskFilter = f;
+      document.getElementById('fAll').classList.toggle('active', f === 'all');
+      document.getElementById('fWork').classList.toggle('active', f === 'working');
+      if (state) renderSessions(state);
+    }
+
+    function selectEngine(eng) {
+      selectedEngine = eng;
+      localStorage.setItem('ai_hud_selected_eng', eng);
+      document.querySelectorAll('.eng-mini').forEach((el) => {
+        el.classList.toggle('active', el.dataset.eng === eng);
+      });
+      if (state) renderQuotaBar(state);
+    }
+
+    function saveCaps() {
+      budgetCaps = {
+        antigravity: Math.max(1, Number(document.getElementById('capAgy').value) || 5),
+        claude: Math.max(1, Number(document.getElementById('capClaude').value) || 5),
+        grok: Math.max(1, Number(document.getElementById('capGrok').value) || 10),
+        deepseek: Math.max(1, Number(document.getElementById('capDeepSeek').value) || 5)
+      };
+      localStorage.setItem('ai_hud_caps', JSON.stringify(budgetCaps));
+      if (state) renderQuotaBar(state);
+    }
+
+    function toggleVisibleEngine(eng) {
+      const idx = visibleEngines.indexOf(eng);
+      if (idx !== -1) {
+        if (visibleEngines.length <= 1) return;
+        visibleEngines.splice(idx, 1);
+      } else {
+        if (visibleEngines.length >= 4) visibleEngines.shift();
+        visibleEngines.push(eng);
+      }
+      localStorage.setItem('ai_hud_visible_engs', JSON.stringify(visibleEngines));
+      if (!visibleEngines.includes(selectedEngine)) {
+        selectedEngine = visibleEngines[0];
+        localStorage.setItem('ai_hud_selected_eng', selectedEngine);
+      }
+      syncEnginePickerUI();
+      renderEngineGrid(state);
+      if (state) renderQuotaBar(state);
+    }
+
+    function syncEnginePickerUI() {
+      document.querySelectorAll('[data-pick]').forEach((b) => {
+        b.classList.toggle('active', visibleEngines.includes(b.dataset.pick));
+      });
+    }
+
+    function renderEngineGrid(data) {
+      const grid = document.getElementById('engGrid');
+      const engStats = data?.summary?.engines || {};
+      const vals = visibleEngines.map((k) => engStats[k]?.total || 0);
+      const maxE = Math.max(1, ...vals);
+      grid.innerHTML = visibleEngines.map((k) => {
+        const def = ENG_DEF[k];
+        if (!def) return '';
+        const t = engStats[k]?.total || 0;
+        const pct = Math.max(t ? 8 : 0, (t / maxE) * 100);
+        const active = k === selectedEngine ? 'active' : '';
+        return `
+          <div class="eng-mini ${active}" data-eng="${k}" onclick="selectEngine('${k}')">
+            <div class="eng-mini-top">
+              <span class="eng-name"><span class="eng-dot" style="background:${def.color}"></span>${def.short}</span>
+              <span class="eng-val">${fmtNum(t)}</span>
+            </div>
+            <div class="eng-track"><div class="eng-fill" style="width:${pct}%;background:${def.color}"></div></div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderQuotaBar(data) {
+      const titleEl = document.getElementById('quotaTitle');
+      const usedEl = document.getElementById('quotaUsed');
+      const resetEl = document.getElementById('quotaReset');
+      const valEl = document.getElementById('quotaVal');
+      const fillEl = document.getElementById('quotaFill');
+      const engStats = data.summary.engines || {};
+      const meta = ENG_DEF[selectedEngine] || ENG_DEF.codex;
+
+      titleEl.textContent = meta.label;
+      valEl.style.color = meta.color;
+      fillEl.style.background = meta.grad;
+
+      if (selectedEngine === 'codex' && data.summary.codexRateLimit) {
+        const rl = data.summary.codexRateLimit;
+        const pct = Math.min(100, Math.max(0, rl.usedPercent));
+        const st = engStats.codex || { total: 0 };
+        valEl.textContent = `${Math.round(pct)}%`;
+        usedEl.textContent = `今日 ${fmtNum(st.total || 0)}`;
+        resetEl.textContent = fmtReset(rl.resetsAt);
+        fillEl.style.width = `${Math.max(3, pct)}%`;
+      } else {
+        const st = engStats[selectedEngine] || { total: 0, cycleTotal: 0 };
+        const used = st.cycleTotal || st.total || 0;
+        const capM = budgetCaps[selectedEngine] || 5;
+        const capTokens = capM * 1_000_000;
+        const pct = Math.min(100, Math.round((used / capTokens) * 100));
+        const resetMs = meta.cycle === 'month' ? data.summary.monthResetAt : data.summary.weekResetAt;
+        valEl.textContent = `${pct}%`;
+        usedEl.textContent = `已用 ${fmtNum(used)} / ${capM}M`;
+        resetEl.textContent = fmtReset(resetMs);
+        fillEl.style.width = `${Math.max(used > 0 ? 4 : 1, pct)}%`;
+      }
+    }
+
+    function setSound(on) {
+      soundEnabled = !!on;
+      localStorage.setItem('ai_hud_sound', soundEnabled ? 'on' : 'off');
+      document.getElementById('optSound').checked = soundEnabled;
+    }
+
+    function setScale(val) {
+      uiScale = Number(val) || 1;
+      localStorage.setItem('ai_hud_scale', String(uiScale));
+      document.documentElement.style.setProperty('--ui-scale', String(uiScale));
+      document.querySelectorAll('[data-scale]').forEach((b) => {
+        b.classList.toggle('active', Number(b.dataset.scale) === uiScale);
+      });
+      setTimeout(() => { resizeWave(); resizePixel(); }, 30);
+    }
+
+    function onToggleCoverMenu(val) {
+      coverMenuBar = !!val;
+      localStorage.setItem('ai_hud_cover_menu', coverMenuBar ? '1' : '0');
+      nativeAction('setCoverMenuBar', coverMenuBar);
+    }
+
+    async function onToggleAutoStart(val) {
+      if (window.webkit?.messageHandlers?.cockpit) {
+        nativeAction('setAutoStart', !!val);
+        showIsland(val ? '✅ 已开启开机自动启动' : '已关闭开机自动启动', val ? 'done' : 'idle');
+        return;
+      }
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ autoStart: !!val })
+        });
+        const j = await res.json();
+        document.getElementById('optAutoStart').checked = !!j.autoStart;
+        showIsland(j.autoStart ? '✅ 已开启开机自动启动' : '已关闭开机自动启动', j.autoStart ? 'done' : 'idle');
+      } catch {}
+    }
+
+    async function openSettings() {
+      document.getElementById('drawerMask').classList.add('open');
+      if (window.webkit?.messageHandlers?.cockpit) {
+        nativeAction('getSettings');
+        return;
+      }
+      try {
+        const res = await fetch('/api/settings');
+        const j = await res.json();
+        document.getElementById('optAutoStart').checked = !!j.autoStart;
+      } catch {}
+    }
+    function closeSettings() { document.getElementById('drawerMask').classList.remove('open'); }
+
+    function testAlert() {
+      playChime('done');
+      showIsland('✨ Antigravity · 任务执行完成', 'done');
+    }
+
+    function quitApp() {
+      if (window.webkit?.messageHandlers?.cockpit) {
+        nativeAction('quit');
+        return;
+      }
+      fetch('/api/quit', { method: 'POST' }).finally(() => {
+        try { window.close(); } catch {}
+      });
+    }
+
+    setTheme(currentTheme);
+    setSound(soundEnabled);
+    setScale(uiScale);
+    document.getElementById('capAgy').value = budgetCaps.antigravity || 5;
+    document.getElementById('capClaude').value = budgetCaps.claude || 5;
+    document.getElementById('capGrok').value = budgetCaps.grok || 10;
+    document.getElementById('capDeepSeek').value = budgetCaps.deepseek || 5;
+    syncEnginePickerUI();
+    renderEngineGrid(null);
+    selectEngine(selectedEngine);
+    document.getElementById('optCoverMenu').checked = coverMenuBar;
+    setSkin(currentSkin);
+
+    const sparkRow = document.getElementById('sparkRow');
+    sparkRow.innerHTML = Array.from({ length: 16 }, () => `<div class="spark-bar" style="height:14%"></div>`).join('');
+
+    setInterval(() => {
+      document.getElementById('clock').textContent = new Date().toTimeString().slice(0, 8);
+    }, 500);
+
+    function renderSessions(data) {
+      const all = data.sessions || [];
+      const filtered = taskFilter === 'working'
+        ? all.filter((s) => s.status === 'working' || s.status === 'waiting')
+        : all;
+
+      const el = document.getElementById('sessStack');
+      const prevScroll = el.scrollTop;
+      el.innerHTML = filtered.map((s) => `
+        <div class="sess-card is-${s.status}">
+          <div class="sess-main">
+            <div class="eng-icon ${s.engine}">${ICONS[s.engine] || ''}</div>
+            <div class="sess-body">
+              <div class="sess-title">${esc(s.title)}</div>
+              <div class="sess-action">${esc(s.lastAction || '就绪')}</div>
+              <div class="sess-sub">
+                <span>${esc(s.engineLabel)}</span>
+                <span>·</span>
+                <span>${esc(s.model)}</span>
+                <span>·</span>
+                <span>${fmtAgo(s.lastActivityAt)}</span>
+              </div>
+            </div>
+          </div>
+          <span class="state-tag ${s.status}">${statusZh(s.status)}</span>
+        </div>
+      `).join('') || `<div class="sess-card"><div class="sess-title" style="color:var(--ink-3)">暂无符合条件的会话</div></div>`;
+      el.scrollTop = prevScroll;
+    }
+
+    function render(data) {
+      state = data;
+      const g = data.globalState || 'idle';
+      document.getElementById('globalDot').className = `dot ${g}`;
+      document.getElementById('globalLabel').textContent =
+        g === 'working' ? `运行中 · ${data.counts.working}` :
+        g === 'waiting' ? `等待确认 · ${data.counts.waiting}` :
+        g === 'done' ? '任务刚完成' : '待机就绪';
+      document.getElementById('sysChip').textContent = `CPU ${data.system.cpuPct}% · MEM ${data.system.memPct}%`;
+
+      const totalToday = data.summary.totalTokensToday || 0;
+      const cacheToday = data.summary.totalCacheToday || 0;
+      const burn = data.summary.burnRatePerMin || 0;
+      document.getElementById('burnChip').textContent = `${fmtNum(burn)} tok/m`;
+      document.getElementById('pxBurnChip').textContent = `${fmtNum(burn)} tok/m`;
+      document.getElementById('heroRate').textContent = `⚡ ${fmtNum(burn)}/m`;
+      document.getElementById('todayVal').textContent = fmtNum(totalToday);
+      document.getElementById('cacheVal').textContent = `缓存 ${fmtNum(cacheToday)}`;
+      document.getElementById('pxToday').textContent = fmtNum(totalToday);
+
+      const rl = data.summary.codexRateLimit;
+      if (rl) {
+        document.getElementById('pxQuota').textContent = `${Math.round(Math.min(100, Math.max(0, rl.usedPercent)))}%`;
+      }
+      renderQuotaBar(data);
+
+      const hist = data.summary.burnHistory || [];
+      const maxH = Math.max(1000, ...hist);
+      const bars = sparkRow.children;
+      for (let i = 0; i < bars.length; i++) {
+        const v = hist[i] || 0;
+        bars[i].style.height = `${Math.max(14, Math.round((v / maxH) * 100))}%`;
+        bars[i].style.opacity = i === bars.length - 1 ? '1' : String(0.35 + (i / bars.length) * 0.58);
+      }
+
+      renderEngineGrid(data);
+
+      document.getElementById('fAll').textContent = `全部 ${(data.sessions || []).length}`;
+      document.getElementById('fWork').textContent = `运行中 ${data.counts.working}`;
+      document.getElementById('pxStatusChip').textContent = `${data.counts.working} 位 AI 正在编码`;
+      document.getElementById('pxActive').textContent = String(data.counts.working);
+      document.getElementById('waveTag').textContent =
+        g === 'working' ? '算力活跃脉冲' : g === 'waiting' ? '等待人工确认' : g === 'done' ? '任务已完成' : '平滑待机';
+      document.getElementById('waveMode').textContent =
+        g === 'working' ? 'ACTIVE' : g === 'waiting' ? 'ATTN' : g === 'done' ? 'DONE' : 'CALM';
+
+      renderSessions(data);
+
+      // Pixel desks (up to 4!)
+      const top4 = (data.sessions || []).slice(0, 4);
+      const deskList = top4.length ? top4 : [
+        { engine: 'antigravity', title: 'Antigravity', status: 'idle' },
+        { engine: 'codex', title: 'Codex', status: 'idle' },
+        { engine: 'claude', title: 'Claude', status: 'idle' },
+        { engine: 'grok', title: 'Grok Build', status: 'idle' }
+      ];
+      document.getElementById('deskBadges').innerHTML = deskList.map((s) => `
+        <div class="desk-pill">
+          <span class="dot ${s.status}"></span>
+          <span class="desk-pill-title">${esc(s.title)}</span>
+        </div>
+      `).join('');
+
+      // Scrollable Live Subtitles (up to 25!)
+      const buildFeed = (arr) => arr.map((f) => `
+        <div class="feed-row">
+          <span class="feed-tag ${f.engine}">${engShort(f.engine)}</span>
+          <span class="feed-time">${fmtTime(f.ts)}</span>
+          <span class="feed-msg">${esc(f.text)}</span>
+        </div>
+      `).join('');
+
+      const fs1 = document.getElementById('feedStack');
+      const s1 = fs1.scrollTop;
+      fs1.innerHTML = buildFeed((data.feed || []).slice(0, 25));
+      fs1.scrollTop = s1;
+
+      const fs2 = document.getElementById('pxFeedStack');
+      const s2 = fs2.scrollTop;
+      fs2.innerHTML = buildFeed((data.feed || []).slice(0, 20));
+      fs2.scrollTop = s2;
+
+      for (const a of (data.alerts || [])) {
+        if (!seenAlerts.has(a.id)) {
+          seenAlerts.add(a.id);
+          playChime(a.type);
+          showIsland(`${a.type === 'waiting' ? '⚠️ 等待确认' : '✅ 任务完成'} · ${a.title}`, a.type);
+        }
+      }
+    }
+
+    // --- Aurora / Cyber ECG Waveform ---
+    const waveCanvas = document.getElementById('waveCanvas');
+    const wCtx = waveCanvas.getContext('2d');
+    let wavePhase = 0;
+
+    function resizeWave() {
+      const rect = waveCanvas.parentElement.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      waveCanvas.width = rect.width * devicePixelRatio;
+      waveCanvas.height = rect.height * devicePixelRatio;
+      wCtx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    }
+
+    function drawWave() {
+      const rect = waveCanvas.parentElement.getBoundingClientRect();
+      if (rect.width && rect.height && currentSkin === 'hud') {
+        const w = rect.width;
+        const h = rect.height;
+        const g = state?.globalState || 'idle';
+        const isCyber = currentTheme === 'cyber';
+        wCtx.clearRect(0, 0, w, h);
+
+        wCtx.strokeStyle = isCyber ? 'rgba(0,240,255,0.09)' : (currentTheme === 'dark' ? 'rgba(255,255,255,0.05)' : 'rgba(12,18,34,0.05)');
+        wCtx.lineWidth = 1;
+        for (let gy = h * 0.3; gy < h; gy += h * 0.28) {
+          wCtx.beginPath(); wCtx.moveTo(0, gy); wCtx.lineTo(w, gy); wCtx.stroke();
+        }
+
+        const c1 = isCyber
+          ? (g === 'working' ? '#00f0ff' : g === 'waiting' ? '#ffb800' : g === 'done' ? '#00ff9d' : '#4f8599')
+          : (g === 'working' ? '#007aff' : g === 'waiting' ? '#f59e0b' : g === 'done' ? '#1db954' : '#8e8e93');
+        const c2 = isCyber
+          ? (g === 'working' ? '#ff2a85' : '#00f0ff')
+          : (g === 'working' ? '#5856d6' : g === 'waiting' ? '#ff4d4f' : g === 'done' ? '#0ca69c' : '#a5b1c9');
+
+        const speed = g === 'working' ? 0.088 : g === 'waiting' ? 0.11 : 0.022;
+        const amp = g === 'working' ? h * 0.29 : g === 'waiting' ? h * 0.24 : h * 0.09;
+        wavePhase += speed;
+
+        const midY = h * 0.62;
+        const pts = [];
+        for (let x = 0; x <= w; x += 2) {
+          const nx = x / w;
+          const env = Math.pow(Math.sin(nx * Math.PI), 1.25);
+          const v = g === 'working'
+            ? Math.sin(nx * 14 - wavePhase) * 0.6 + Math.sin(nx * 28 - wavePhase * 1.6) * 0.4
+            : Math.sin(nx * 7.5 - wavePhase);
+          pts.push([x, midY + v * amp * env]);
+        }
+
+        const fillGrad = wCtx.createLinearGradient(0, midY - amp, 0, h);
+        fillGrad.addColorStop(0, c1 + '44');
+        fillGrad.addColorStop(1, c1 + '00');
+        wCtx.beginPath();
+        wCtx.moveTo(0, h);
+        pts.forEach(([x, y]) => wCtx.lineTo(x, y));
+        wCtx.lineTo(w, h);
+        wCtx.closePath();
+        wCtx.fillStyle = fillGrad;
+        wCtx.fill();
+
+        const strokeGrad = wCtx.createLinearGradient(0, 0, w, 0);
+        strokeGrad.addColorStop(0, c1);
+        strokeGrad.addColorStop(1, c2);
+        wCtx.beginPath();
+        pts.forEach(([x, y], i) => (i === 0 ? wCtx.moveTo(x, y) : wCtx.lineTo(x, y)));
+        wCtx.strokeStyle = strokeGrad;
+        wCtx.lineWidth = isCyber ? 2.4 : 2.5;
+        wCtx.shadowColor = c1;
+        wCtx.shadowBlur = isCyber ? 14 : (g === 'working' ? 10 : 3);
+        wCtx.stroke();
+        wCtx.shadowBlur = 0;
+      }
+      requestAnimationFrame(drawWave);
+    }
+
+    // --- Cozy / Cyber Pixel Studio Diorama (Up to 4 Desks!) ---
+    const pixelCanvas = document.getElementById('pixelCanvas');
+    const pCtx = pixelCanvas.getContext('2d');
+    let pxTick = 0;
+
+    function resizePixel() {
+      const rect = pixelCanvas.parentElement.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      pixelCanvas.width = rect.width * devicePixelRatio;
+      pixelCanvas.height = rect.height * devicePixelRatio;
+      pCtx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    }
+
+    function drawPixelStudio() {
+      const rect = pixelCanvas.parentElement.getBoundingClientRect();
+      if (rect.width && rect.height && currentSkin === 'pixel') {
+        pxTick++;
+        const w = rect.width;
+        const h = rect.height;
+        const S = Math.max(3, Math.floor(Math.min(w / 128, h / 56)));
+        const r = (x, y, rw, rh, c) => { pCtx.fillStyle = c; pCtx.fillRect(Math.round(x), Math.round(y), Math.round(rw), Math.round(rh)); };
+
+        const hour = new Date().getHours();
+        const isCyber = currentTheme === 'cyber';
+        const isNight = isCyber || currentTheme === 'dark' || hour >= 19 || hour < 6;
+        const isSunset = !isNight && hour >= 16;
+        const floorY = Math.round(h * 0.72);
+
+        const wGrad = pCtx.createLinearGradient(0, 0, 0, floorY);
+        wGrad.addColorStop(0, isCyber ? '#060c1d' : (isNight ? '#131a2e' : '#eef3fc'));
+        wGrad.addColorStop(1, isCyber ? '#0c1630' : (isNight ? '#1d2742' : '#e0e9f7'));
+        pCtx.fillStyle = wGrad; pCtx.fillRect(0, 0, w, floorY);
+
+        const fGrad = pCtx.createLinearGradient(0, floorY, 0, h);
+        fGrad.addColorStop(0, isCyber ? '#0a1428' : (isNight ? '#242b42' : '#d8c3a8'));
+        fGrad.addColorStop(1, isCyber ? '#050a16' : (isNight ? '#1a2033' : '#c6ad8e'));
+        pCtx.fillStyle = fGrad; pCtx.fillRect(0, floorY, w, h - floorY);
+        r(0, floorY, w, S * 0.8, isCyber ? '#00f0ff55' : (isNight ? '#354061' : '#b89b78'));
+
+        const rugX = Math.round(w * 0.08);
+        const rugW = Math.round(w * 0.84);
+        r(rugX, floorY + S * 1.4, rugW, S * 6.4, isCyber ? 'rgba(0,240,255,0.10)' : (isNight ? 'rgba(88,86,214,0.18)' : 'rgba(255,255,255,0.55)'));
+
+        const winX = Math.round(w * 0.07);
+        const winY = Math.round(h * 0.08);
+        const winW = Math.round(w * 0.86);
+        const winH = Math.round(h * 0.40);
+        r(winX - 4, winY - 4, winW + 8, winH + 8, isCyber ? '#00f0ff66' : (isNight ? '#2c3757' : '#ffffff'));
+
+        const skyGrad = pCtx.createLinearGradient(0, winY, 0, winY + winH);
+        if (isCyber) {
+          skyGrad.addColorStop(0, '#040614');
+          skyGrad.addColorStop(0.65, '#190830');
+          skyGrad.addColorStop(1, '#2b0b42');
+        } else if (isNight) {
+          skyGrad.addColorStop(0, '#091024');
+          skyGrad.addColorStop(1, '#1c2d5c');
+        } else if (isSunset) {
+          skyGrad.addColorStop(0, '#7eb4ff');
+          skyGrad.addColorStop(0.55, '#ffc4ad');
+          skyGrad.addColorStop(1, '#ffe4a3');
+        } else {
+          skyGrad.addColorStop(0, '#6db8ff');
+          skyGrad.addColorStop(1, '#d2ecff');
+        }
+        pCtx.fillStyle = skyGrad; pCtx.fillRect(winX, winY, winW, winH);
+
+        // Skyline
+        const cityCol = isCyber ? '#070b1c' : (isNight ? '#101a38' : (isSunset ? '#b3a3c7' : '#9cc2e8'));
+        for (let bx = winX + 6; bx < winX + winW - 18; bx += S * 5.2) {
+          const bh = S * (2.5 + ((bx * 7) % 5));
+          r(bx, winY + winH - bh, S * 4, bh, cityCol);
+          if (isNight) {
+            r(bx + S * 0.8, winY + winH - bh + S * 0.8, S * 0.8, S * 0.8, isCyber ? '#00f0ff' : '#ffe28a');
+            r(bx + S * 2.2, winY + winH - bh + S * 1.8, S * 0.8, S * 0.8, isCyber ? '#ff2a85' : '#8ad2ff');
+          }
+        }
+
+        // Cat on windowsill
+        const catX = winX + Math.round(winW * 0.47);
+        const catY = winY + winH - S * 2;
+        r(catX, catY, S * 3.8, S * 2, isCyber ? '#00f0ff' : '#f4a261');
+        r(catX + S * 3, catY - S, S * 1.8, S * 1.8, isCyber ? '#00f0ff' : '#f4a261');
+        r(catX - S * 1.3, catY + S * 0.4 + Math.sin(pxTick * 0.08) * S * 0.5, S * 1.5, S * 0.7, isCyber ? '#ff2a85' : '#e76f51');
+
+        r(winX + winW * 0.33, winY, 3, winH, isCyber ? '#00f0ff44' : (isNight ? '#2c3757' : '#ffffff'));
+        r(winX + winW * 0.66, winY, 3, winH, isCyber ? '#00f0ff44' : (isNight ? '#2c3757' : '#ffffff'));
+
+        // Desks (up to 4!)
+        const desks = (state?.sessions || []).slice(0, 4);
+        const fallback = [
+          { engine: 'antigravity', status: 'idle' },
+          { engine: 'codex', status: 'idle' },
+          { engine: 'claude', status: 'idle' },
+          { engine: 'grok', status: 'idle' }
+        ];
+        const list = desks.length ? desks : fallback;
+        const slotW = (w * 0.86) / Math.max(1, list.length);
+        const startX = w * 0.07;
+
+        const hoodieMap = {
+          antigravity: ['#5856d6', '#8482ff'],
+          codex: ['#0ca69c', '#3ae3cf'],
+          claude: ['#ff4d4f', '#ff8587'],
+          grok: ['#9333ea', '#e879f9'],
+          deepseek: ['#4d6bfe', '#7aa2ff']
+        };
+
+        list.forEach((sess, idx) => {
+          const cx = Math.round(startX + slotW * idx + slotW * 0.5);
+          const deskY = floorY - S * 4.2;
+          const [hoodie, hoodieHi] = hoodieMap[sess.engine] || ['#5856d6', '#8482ff'];
+          const isW = sess.status === 'working';
+          const isWait = sess.status === 'waiting';
+          const isDone = sess.status === 'done';
+
+          const bob = isW ? (pxTick % 14 < 7 ? -S * 0.45 : 0) : Math.sin(pxTick * 0.05 + idx) * S * 0.2;
+          const charX = cx - S * 2.6;
+          const charY = deskY - S * 5.4 + bob;
+
+          r(charX - S * 0.7, charY - S * 1.2, S * 6.8, S * 5.8, isCyber ? '#13203d' : (isNight ? '#2b354f' : '#aebbd1'));
+          r(charX + S, charY - S * 3.6, S * 3.4, S * 3.4, '#ffd8bc');
+          r(charX + S * 0.7, charY - S * 4.5, S * 4, S * 1.3, '#242938');
+          r(charX + S * 0.3, charY - S * 3, S * 0.7, S * 1.8, hoodieHi);
+          r(charX + S * 4.3, charY - S * 3, S * 0.7, S * 1.8, hoodieHi);
+          if ((pxTick + idx * 41) % 130 >= 5) {
+            r(charX + S * 1.7, charY - S * 2.2, S * 0.6, S * 0.7, '#171a24');
+            r(charX + S * 3.0, charY - S * 2.2, S * 0.6, S * 0.7, '#171a24');
+          }
+          r(charX + S * 0.2, charY, S * 4.9, S * 4.6, hoodie);
+          r(charX + S * 0.9, charY + S * 0.6, S * 3.4, S * 0.9, hoodieHi);
+
+          // Desk
+          r(cx - S * 7.6, deskY, S * 15.2, S * 1.7, isCyber ? '#112240' : (isNight ? '#635042' : '#cfac87'));
+          r(cx - S * 7.6, deskY, S * 15.2, S * 0.45, isCyber ? '#00f0ff88' : (isNight ? '#7c6554' : '#e6c9a8'));
+          r(cx - S * 6.6, deskY + S * 1.7, S * 1.2, S * 4.4, isCyber ? '#0a162b' : (isNight ? '#3d322b' : '#ab8662'));
+          r(cx + S * 5.4, deskY + S * 1.7, S * 1.2, S * 4.4, isCyber ? '#0a162b' : (isNight ? '#3d322b' : '#ab8662'));
+
+          // Monitor
+          r(cx - S * 4.1, deskY - S * 4.3, S * 8.2, S * 4.1, '#151c2c');
+          const scr = isW ? '#0e244a' : isWait ? '#3d2408' : isDone ? '#0b3622' : '#222a3d';
+          r(cx - S * 3.5, deskY - S * 3.7, S * 7, S * 2.9, scr);
+          if (isW) {
+            const sc = (pxTick >> 2) % 3;
+            r(cx - S * 3, deskY - S * 3.2 + sc * S * 0.22, S * 3.8, S * 0.5, isCyber ? '#00f0ff' : '#52b2ff');
+            r(cx - S * 3, deskY - S * 2.3, S * 5.2, S * 0.5, isCyber ? '#00ff9d' : '#6ce6c2');
+            r(cx - S * 3, deskY - S * 1.4, S * 2.6, S * 0.5, isCyber ? '#ff2a85' : '#b69eff');
+          } else if (isDone) {
+            r(cx - S * 1.6, deskY - S * 2.5, S * 3.2, S * 0.65, '#00ff9d');
+          }
+
+          // Floating indicator
+          if (isW) {
+            const fy = charY - S * 7 - ((pxTick + idx * 11) % 18) * 0.3;
+            r(cx - S * 1.8, fy, S, S, isCyber ? '#00f0ff' : '#007aff');
+            r(cx + S * 1.0, fy - S * 0.9, S, S, isCyber ? '#ff2a85' : '#5856d6');
+          } else if (isWait) {
+            const by = charY - S * 7.8 + Math.sin(pxTick * 0.25) * S * 0.7;
+            r(cx - S * 1.6, by, S * 3.2, S * 3, '#ffb800');
+          } else if (isDone) {
+            const by = charY - S * 7.4;
+            r(cx - S * 1.6, by, S * 3.2, S * 2.6, '#00ff9d');
+          }
+        });
+      }
+      requestAnimationFrame(drawPixelStudio);
+    }
+
+    window.addEventListener('resize', () => { resizeWave(); resizePixel(); });
+    resizeWave();
+    resizePixel();
+    drawWave();
+    drawPixelStudio();
+
+    // Native Swift direct push channel (zero Node, zero TCP port!)
+    window.onNativeSnapshot = (data) => {
+      try { render(data); } catch {}
+    };
+    window.onNativeSettings = (cfg) => {
+      if (!cfg) return;
+      if (typeof cfg.autoStart === 'boolean') {
+        document.getElementById('optAutoStart').checked = cfg.autoStart;
+      }
+      if (typeof cfg.coverMenuBar === 'boolean') {
+        coverMenuBar = cfg.coverMenuBar;
+        document.getElementById('optCoverMenu').checked = coverMenuBar;
+      }
+    };
+
+    function cmpVer(a, b) {
+      const pa = String(a || '').replace(/^v/i, '').split('.').map(Number);
+      const pb = String(b || '').replace(/^v/i, '').split('.').map(Number);
+      for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+        const x = pa[i] || 0, y = pb[i] || 0;
+        if (x > y) return 1;
+        if (x < y) return -1;
+      }
+      return 0;
+    }
+
+    async function checkForUpdates(manual = false) {
+      const statusEl = document.getElementById('updateStatus');
+      const btnDo = document.getElementById('btnDoUpd');
+      const dotEl = document.getElementById('updDot');
+      if (manual && statusEl) statusEl.textContent = '正在检查 GitHub 最新版本…';
+      try {
+        const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+          headers: { Accept: 'application/vnd.github+json' }
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const rel = await res.json();
+        const tag = rel.tag_name || '';
+        const isWin = /Windows/i.test(navigator.userAgent);
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        const matched = assets.find((a) => isWin ? /\.zip$/i.test(a.name) : /\.dmg$/i.test(a.name));
+        latestRelease = {
+          tag,
+          url: matched?.browser_download_url || rel.html_url
+        };
+        if (tag && cmpVer(tag, APP_VERSION) > 0) {
+          if (statusEl) statusEl.textContent = `✨ 发现新版本 ${tag}（当前 v${APP_VERSION}）`;
+          if (btnDo) { btnDo.textContent = `下载 ${tag}`; btnDo.classList.remove('hidden'); }
+          if (dotEl) dotEl.classList.remove('hidden');
+          showIsland(`✨ 发现新版本 ${tag}，点右上角设置下载`, 'done');
+        } else {
+          if (statusEl) statusEl.textContent = `已是最新版本 v${APP_VERSION}`;
+          if (btnDo) btnDo.classList.add('hidden');
+          if (dotEl) dotEl.classList.add('hidden');
+          if (manual) showIsland(`✅ 当前已是最新版 v${APP_VERSION}`, 'done');
+        }
+      } catch {
+        if (manual && statusEl) statusEl.textContent = '检查失败（请确认网络可访问 GitHub）';
+      }
+    }
+
+    function downloadUpdate() {
+      if (!latestRelease?.url) return;
+      if (window.webkit?.messageHandlers?.cockpit) {
+        nativeAction('openURL', latestRelease.url);
+      } else {
+        window.open(latestRelease.url, '_blank');
+      }
+      showIsland(`⬇️ 正在打开 ${latestRelease.tag} 下载链接`, 'working');
+    }
+
+    setTimeout(() => checkForUpdates(false), 5000);
+
+    function connect() {
+      if (window.webkit?.messageHandlers?.cockpit) {
+        nativeAction('getSettings');
+        return;
+      }
+      const es = new EventSource('/api/stream');
+      es.onmessage = (ev) => { try { render(JSON.parse(ev.data)); } catch {} };
+      es.onerror = () => { es.close(); setTimeout(connect, 2500); };
+    }
+    connect();
+  </script>
+</body>
+</html>

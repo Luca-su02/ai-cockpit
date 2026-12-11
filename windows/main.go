@@ -1,0 +1,1144 @@
+package main
+
+import (
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+//go:embed public/index.html
+var embeddedHTML []byte
+
+const defaultPort = 4747
+
+var (
+	reMeta    = regexp.MustCompile(`(?is)<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>`)
+	reSys     = regexp.MustCompile(`(?is)<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>`)
+	reTsTag   = regexp.MustCompile(`(?is)<timestamp>.*?</timestamp>`)
+	reTags    = regexp.MustCompile(`<[^>]+>`)
+	reSpaces  = regexp.MustCompile(`\s+`)
+	reUuid    = regexp.MustCompile(`(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
+	reExecPfx = regexp.MustCompile(`(?i)^//\s*@exec:.*?\}\s*`)
+)
+
+func readTail(path string, maxBytes int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return ""
+	}
+	start := int64(0)
+	if st.Size() > maxBytes {
+		start = st.Size() - maxBytes
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return ""
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return ""
+	}
+	s := string(b)
+	if start > 0 {
+		if idx := strings.IndexByte(s, '\n'); idx != -1 {
+			s = s[idx+1:]
+		}
+	}
+	return s
+}
+
+func parseJSONLines(text string) []map[string]any {
+	var out []map[string]any
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if !strings.HasPrefix(t, "{") {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(t), &obj) == nil {
+			out = append(out, obj)
+		}
+	}
+	return out
+}
+
+func cleanText(raw string, maxLen int) string {
+	if raw == "" {
+		return ""
+	}
+	s := reMeta.ReplaceAllString(raw, " ")
+	s = reSys.ReplaceAllString(s, " ")
+	s = reTsTag.ReplaceAllString(s, " ")
+	s = reTags.ReplaceAllString(s, " ")
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.ReplaceAll(s, "`", "")
+	s = strings.TrimSpace(reSpaces.ReplaceAllString(s, " "))
+	runes := []rune(s)
+	if len(runes) > maxLen {
+		return string(runes[:maxLen-1]) + "…"
+	}
+	return s
+}
+
+func formatTool(name string, input any) string {
+	lower := strings.ToLower(name)
+	if lower == "wait" {
+		return "等待终端输出…"
+	}
+	var raw string
+	switch v := input.(type) {
+	case string:
+		raw = v
+	default:
+		if b, err := json.Marshal(v); err == nil {
+			raw = string(b)
+		}
+	}
+	if lower == "exec" || lower == "run_command" || lower == "bash" || lower == "shell" {
+		raw = reExecPfx.ReplaceAllString(raw, "")
+		c := cleanText(raw, 72)
+		if c == "" {
+			return "执行命令"
+		}
+		return "执行 " + c
+	}
+	c := cleanText(raw, 72)
+	if c == "" {
+		return name
+	}
+	return name + " · " + c
+}
+
+func parseTsMs(v any, fallback int64) int64 {
+	switch t := v.(type) {
+	case float64:
+		if t > 1e12 {
+			return int64(t)
+		}
+		return int64(t * 1000)
+	case string:
+		if parsed, err := time.Parse(time.RFC3339Nano, t); err == nil {
+			return parsed.UnixMilli()
+		}
+		if parsed, err := time.Parse(time.RFC3339, t); err == nil {
+			return parsed.UnixMilli()
+		}
+	}
+	return fallback
+}
+
+func isToday(ms int64) bool {
+	t := time.UnixMilli(ms)
+	now := time.Now()
+	return t.Year() == now.Year() && t.YearDay() == now.YearDay()
+}
+
+func isThisWeek(ms int64) bool {
+	t := time.UnixMilli(ms)
+	y1, w1 := t.ISOWeek()
+	y2, w2 := time.Now().ISOWeek()
+	return y1 == y2 && w1 == w2
+}
+
+func isThisMonth(ms int64) bool {
+	t := time.UnixMilli(ms)
+	now := time.Now()
+	return t.Year() == now.Year() && t.Month() == now.Month()
+}
+
+func nextWeekResetMs() int64 {
+	now := time.Now()
+	wd := int(now.Weekday())
+	if wd == 0 {
+		wd = 7
+	}
+	days := 8 - wd
+	next := time.Date(now.Year(), now.Month(), now.Day()+days, 0, 0, 0, 0, now.Location())
+	return next.UnixMilli()
+}
+
+func nextMonthResetMs() int64 {
+	now := time.Now()
+	next := time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, now.Location())
+	return next.UnixMilli()
+}
+
+func inferStatus(lastMs int64, explicit string) string {
+	age := float64(time.Now().UnixMilli()-lastMs) / 1000.0
+	if explicit == "waiting" && age < 600 {
+		return "waiting"
+	}
+	if explicit == "done" {
+		if age < 3 {
+			return "working"
+		}
+		if age < 180 {
+			return "done"
+		}
+		return "idle"
+	}
+	if explicit == "working" && age < 55 {
+		return "working"
+	}
+	if age < 45 {
+		return "working"
+	}
+	if age < 180 {
+		return "done"
+	}
+	return "idle"
+}
+
+func intVal(v any) int {
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	return 0
+}
+
+func strVal(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+type fileRec struct {
+	path    string
+	mtimeMs int64
+	size    int64
+}
+
+func liveFileSize(path string, fallback int64) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return fallback
+	}
+	defer f.Close()
+	if end, err := f.Seek(0, io.SeekEnd); err == nil {
+		return end
+	}
+	return fallback
+}
+
+func (c *Collector) findRecentFiles(root, ext string, maxDepth, limit int, skipDirs map[string]bool) []fileRec {
+	var found []fileRec
+	rootClean := filepath.Clean(root)
+	baseSep := strings.Count(rootClean, string(os.PathSeparator))
+	nowMs := time.Now().UnixMilli()
+
+	_ = filepath.WalkDir(rootClean, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		depth := strings.Count(p, string(os.PathSeparator)) - baseSep
+		if d.IsDir() {
+			if depth > maxDepth || (skipDirs != nil && skipDirs[d.Name()]) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ext) {
+			if info, err := d.Info(); err == nil {
+				mt := info.ModTime().UnixMilli()
+				// On Windows NTFS, FindNextFile caches both ModTime and Size while a file handle is open.
+				// Seeking directly on the opened handle reads the true live FCB byte length immediately!
+				sz := liveFileSize(p, info.Size())
+				if prevSz, ok := c.fileSizes[p]; ok && sz != prevSz {
+					c.fileWriteAt[p] = nowMs
+				}
+				c.fileSizes[p] = sz
+				if wAt := c.fileWriteAt[p]; wAt > mt {
+					mt = wAt
+				}
+				found = append(found, fileRec{path: p, mtimeMs: mt, size: sz})
+			}
+		}
+		return nil
+	})
+	sort.Slice(found, func(i, j int) bool { return found[i].mtimeMs > found[j].mtimeMs })
+	if len(found) > limit {
+		found = found[:limit]
+	}
+	return found
+}
+
+type engineResult struct {
+	sessions  []map[string]any
+	feed      []map[string]any
+	tokens    map[string]int
+	recent    []int
+	rateLimit map[string]any
+}
+
+type Collector struct {
+	home                string
+	prevStatus          map[string]string
+	lastAlertTime       map[string]int64
+	lastAlertedActivity map[string]int64
+	fileSizes           map[string]int64
+	fileWriteAt         map[string]int64
+	burnHist            []int
+	lastBucket          int64
+}
+
+func newCollector() *Collector {
+	h, _ := os.UserHomeDir()
+	return &Collector{
+		home:                h,
+		prevStatus:          map[string]string{},
+		lastAlertTime:       map[string]int64{},
+		lastAlertedActivity: map[string]int64{},
+		fileSizes:           map[string]int64{},
+		fileWriteAt:         map[string]int64{},
+		burnHist:            make([]int, 16),
+		lastBucket:          time.Now().Unix() / 15,
+	}
+}
+
+func (c *Collector) collectAntigravity() engineResult {
+	res := engineResult{tokens: map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0}}
+	brainDir := filepath.Join(c.home, ".gemini", "antigravity", "brain")
+	dirs, err := os.ReadDir(brainDir)
+	if err != nil {
+		return res
+	}
+	var items []struct {
+		id      string
+		path    string
+		mtimeMs int64
+	}
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		p := filepath.Join(brainDir, d.Name(), ".system_generated", "logs", "transcript.jsonl")
+		if st, err := os.Stat(p); err == nil {
+			items = append(items, struct {
+				id      string
+				path    string
+				mtimeMs int64
+			}{d.Name(), p, st.ModTime().UnixMilli()})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].mtimeMs > items[j].mtimeMs })
+	if len(items) > 12 {
+		items = items[:12]
+	}
+	nowMs := time.Now().UnixMilli()
+
+	for _, it := range items {
+		entries := parseJSONLines(readTail(it.path, 300*1024))
+		if len(entries) == 0 {
+			continue
+		}
+		title := "Antigravity " + it.id[:min(6, len(it.id))]
+		model := "Gemini"
+		lastMs := it.mtimeMs
+		lastAction := "就绪"
+		explicit := ""
+		sessTok := 0
+
+		for _, e := range entries {
+			ts := parseTsMs(e["created_at"], it.mtimeMs)
+			if ts > lastMs {
+				lastMs = ts
+			}
+			if m := strVal(e["model"]); m != "" {
+				model = m
+			}
+			inp := intVal(e["input_tokens"])
+			cache := intVal(e["cache_read_tokens"])
+			out := intVal(e["output_tokens"])
+			if inp+out > 0 || cache > 0 {
+				sessTok += inp + out
+				if isToday(ts) {
+					res.tokens["input"] += inp
+					res.tokens["cache"] += cache
+					res.tokens["output"] += out
+					res.tokens["total"] += inp + out
+				}
+				if isThisWeek(ts) {
+					res.tokens["cycleTotal"] += inp + out
+				}
+				if nowMs-ts < 60_000 {
+					res.recent = append(res.recent, inp+out)
+				}
+			}
+			tp := strVal(e["type"])
+			switch {
+			case tp == "USER_INPUT":
+				if ct := cleanText(strVal(e["content"]), 36); ct != "" {
+					title = ct
+				}
+			case tp == "PLANNER_RESPONSE":
+				raw := strVal(e["response"])
+				if raw == "" {
+					raw = strVal(e["content"])
+				}
+				if raw == "" {
+					raw = strVal(e["thinking"])
+				}
+				if ct := cleanText(raw, 96); ct != "" {
+					lastAction = ct
+					res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "kind": "reply", "text": ct})
+				}
+				if strVal(e["status"]) == "RUNNING" {
+					explicit = "working"
+				}
+			case tp == "RUN_COMMAND" || tp == "COMMAND_STATUS":
+				raw := strVal(e["command"])
+				if raw == "" {
+					raw = strVal(e["content"])
+				}
+				if ct := cleanText(raw, 90); ct != "" {
+					lastAction = "⌘ " + ct
+					res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "kind": "tool", "text": lastAction})
+				}
+			case strings.Contains(tp, "ASK"):
+				explicit = "waiting"
+				lastAction = "等待你的选择/确认"
+			}
+		}
+		if strVal(entries[len(entries)-1]["status"]) == "RUNNING" {
+			explicit = "working"
+		}
+		res.sessions = append(res.sessions, map[string]any{
+			"id": "agy-" + it.id, "engine": "antigravity", "engineLabel": "Antigravity",
+			"title": title, "model": model, "status": inferStatus(lastMs, explicit),
+			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+		})
+	}
+	return res
+}
+
+func readFirstJSONLine(path string) map[string]any {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	buf := make([]byte, 8192)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return nil
+	}
+	s := string(buf[:n])
+	if idx := strings.IndexByte(s, '\n'); idx != -1 {
+		s = s[:idx]
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(strings.TrimSpace(s)), &obj) == nil {
+		return obj
+	}
+	return nil
+}
+
+func (c *Collector) collectCodex() engineResult {
+	res := engineResult{tokens: map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0}}
+	titleMap := map[string]string{}
+	idxPath := filepath.Join(c.home, ".codex", "session_index.jsonl")
+	for _, row := range parseJSONLines(readTail(idxPath, 256*1024)) {
+		if id, name := strVal(row["id"]), strVal(row["thread_name"]); id != "" && name != "" {
+			titleMap[id] = name
+		}
+	}
+
+	dir := filepath.Join(c.home, ".codex", "sessions")
+	nowMs := time.Now().UnixMilli()
+	var rlTs int64
+	seenThread := map[string]bool{}
+
+	for _, f := range c.findRecentFiles(dir, ".jsonl", 4, 24, nil) {
+		entries := parseJSONLines(readTail(f.path, 340*1024))
+		if len(entries) == 0 {
+			continue
+		}
+		isSubagent := false
+		if meta := readFirstJSONLine(f.path); strVal(meta["type"]) == "session_meta" {
+			if mp, ok := meta["payload"].(map[string]any); ok {
+				if strVal(mp["parent_thread_id"]) != "" {
+					isSubagent = true
+				}
+				if mid, sid := strVal(mp["id"]), strVal(mp["session_id"]); mid != "" && sid != "" && mid != sid {
+					isSubagent = true
+				}
+				if strings.Contains(strings.ToLower(strVal(mp["source"])), "subagent") {
+					isSubagent = true
+				}
+				if sm, ok := mp["source"].(map[string]any); ok && sm["subagent"] != nil {
+					isSubagent = true
+				}
+			}
+		}
+
+		base := strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
+		if strings.Contains(base, "_") {
+			isSubagent = true
+		}
+		threadId := base
+		if m := reUuid.FindStringSubmatch(base); len(m) > 1 {
+			threadId = m[1]
+		}
+		model := "Codex"
+		lastMs := f.mtimeMs
+		lastAction := "运行中"
+		sessTok := 0
+
+		for _, e := range entries {
+			ts := parseTsMs(e["timestamp"], f.mtimeMs)
+			if ts > lastMs {
+				lastMs = ts
+			}
+			tp := strVal(e["type"])
+			p, _ := e["payload"].(map[string]any)
+			if p == nil {
+				continue
+			}
+			switch tp {
+			case "token_usage_record":
+				if tid := strVal(p["thread_id"]); tid != "" {
+					threadId = tid
+				}
+				if m := strVal(p["model"]); m != "" {
+					model = m
+				}
+				if u, ok := p["usage"].(map[string]any); ok {
+					inp := intVal(u["input_tokens"])
+					cache := intVal(u["cached_input_tokens"])
+					out := intVal(u["output_tokens"])
+					nonCached := max(0, inp-cache)
+					if isToday(ts) {
+						res.tokens["input"] += nonCached
+						res.tokens["cache"] += cache
+						res.tokens["output"] += out
+						res.tokens["total"] += nonCached + out
+					}
+					if nowMs-ts < 60_000 {
+						res.recent = append(res.recent, nonCached+out)
+					}
+				}
+				if ttu, ok := p["thread_token_usage"].(map[string]any); ok {
+					sessTok = intVal(ttu["total_tokens"])
+				}
+			case "event_msg":
+				if strVal(p["type"]) == "token_count" {
+					if rls, ok := p["rate_limits"].(map[string]any); ok {
+						if pri, ok := rls["primary"].(map[string]any); ok && ts >= rlTs {
+							rlTs = ts
+							rl := map[string]any{
+								"usedPercent":   pri["used_percent"],
+								"windowMinutes": intVal(pri["window_minutes"]),
+							}
+							if ra, ok := pri["resets_at"].(float64); ok {
+								rl["resetsAt"] = int64(ra * 1000)
+							}
+							res.rateLimit = rl
+						}
+					}
+				}
+			case "response_item":
+				if isSubagent {
+					continue
+				}
+				pt := strVal(p["type"])
+				if pt == "custom_tool_call" || pt == "function_call" {
+					inp := p["input"]
+					if inp == nil {
+						inp = p["arguments"]
+					}
+					lastAction = formatTool(strVal(p["name"]), inp)
+					res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "tool", "text": lastAction})
+				} else if pt == "message" && strVal(p["role"]) == "assistant" {
+					if arr, ok := p["content"].([]any); ok {
+						var sb strings.Builder
+						for _, item := range arr {
+							if m, ok := item.(map[string]any); ok {
+								sb.WriteString(strVal(m["text"]))
+								sb.WriteByte(' ')
+							}
+						}
+						if ct := cleanText(sb.String(), 96); ct != "" {
+							lastAction = ct
+							res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "reply", "text": ct})
+						}
+					}
+				}
+			}
+		}
+
+		if isSubagent || seenThread[threadId] {
+			continue
+		}
+		title := titleMap[threadId]
+		if title == "" {
+			continue
+		}
+		seenThread[threadId] = true
+
+		codexExplicit := ""
+		if last := entries[len(entries)-1]; strVal(last["type"]) == "event_msg" {
+			if lp, ok := last["payload"].(map[string]any); ok {
+				pt := strVal(lp["type"])
+				if pt == "task_complete" || pt == "turn_aborted" {
+					codexExplicit = "done"
+				}
+			}
+		}
+
+		res.sessions = append(res.sessions, map[string]any{
+			"id": "codex-" + threadId, "engine": "codex", "engineLabel": "Codex",
+			"title": cleanText(title, 36), "model": model, "status": inferStatus(lastMs, codexExplicit),
+			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+		})
+	}
+	return res
+}
+
+func (c *Collector) collectClaude() engineResult {
+	res := engineResult{tokens: map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0}}
+	dir := filepath.Join(c.home, ".claude", "projects")
+	nowMs := time.Now().UnixMilli()
+
+	for _, f := range c.findRecentFiles(dir, ".jsonl", 3, 12, nil) {
+		entries := parseJSONLines(readTail(f.path, 240*1024))
+		if len(entries) == 0 {
+			continue
+		}
+		id := strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
+		title := "Claude " + id[:min(6, len(id))]
+		model := "Claude"
+		lastMs := f.mtimeMs
+		lastAction := "就绪"
+		sessTok := 0
+
+		for _, e := range entries {
+			ts := parseTsMs(e["timestamp"], f.mtimeMs)
+			if ts > lastMs {
+				lastMs = ts
+			}
+			tp := strVal(e["type"])
+			if tp == "user" {
+				if msg, ok := e["message"].(map[string]any); ok {
+					var raw string
+					if s, ok := msg["content"].(string); ok {
+						raw = s
+					} else if arr, ok := msg["content"].([]any); ok {
+						var sb strings.Builder
+						for _, it := range arr {
+							if m, ok := it.(map[string]any); ok {
+								sb.WriteString(strVal(m["text"]) + " ")
+							}
+						}
+						raw = sb.String()
+					}
+					if ct := cleanText(raw, 36); ct != "" {
+						title = ct
+					}
+				}
+			} else if tp == "last-prompt" {
+				if ct := cleanText(strVal(e["lastPrompt"]), 36); ct != "" {
+					title = ct
+				}
+			} else if tp == "assistant" {
+				if m, ok := e["message"].(map[string]any); ok {
+					if mod := strVal(m["model"]); mod != "" && mod != "<synthetic>" {
+						model = mod
+					}
+					if u, ok := m["usage"].(map[string]any); ok {
+						inp := intVal(u["input_tokens"])
+						cache := intVal(u["cache_read_input_tokens"])
+						out := intVal(u["output_tokens"])
+						sessTok += inp + out
+						if isToday(ts) {
+							res.tokens["input"] += inp
+							res.tokens["cache"] += cache
+							res.tokens["output"] += out
+							res.tokens["total"] += inp + out
+						}
+						if isThisWeek(ts) {
+							res.tokens["cycleTotal"] += inp + out
+						}
+						if nowMs-ts < 60_000 {
+							res.recent = append(res.recent, inp+out)
+						}
+					}
+					if blocks, ok := m["content"].([]any); ok {
+						for _, bi := range blocks {
+							b, _ := bi.(map[string]any)
+							bt := strVal(b["type"])
+							if bt == "tool_use" {
+								lastAction = formatTool(strVal(b["name"]), b["input"])
+								res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "kind": "tool", "text": lastAction})
+							} else if bt == "text" {
+								if ct := cleanText(strVal(b["text"]), 96); ct != "" {
+									lastAction = ct
+									res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "kind": "reply", "text": ct})
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		claudeExplicit := ""
+		if last := entries[len(entries)-1]; strVal(last["type"]) == "last-prompt" {
+			claudeExplicit = "done"
+		} else if strVal(last["type"]) == "assistant" {
+			if m, ok := last["message"].(map[string]any); ok {
+				blocks, _ := m["content"].([]any)
+				hasTool := false
+				for _, bi := range blocks {
+					if b, ok := bi.(map[string]any); ok && strVal(b["type"]) == "tool_use" {
+						hasTool = true
+					}
+				}
+				if strVal(m["stop_reason"]) == "end_turn" || (!hasTool && len(blocks) > 0) {
+					claudeExplicit = "done"
+				}
+			}
+		}
+
+		res.sessions = append(res.sessions, map[string]any{
+			"id": "claude-" + id, "engine": "claude", "engineLabel": "Claude",
+			"title": title, "model": model, "status": inferStatus(lastMs, claudeExplicit),
+			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+		})
+	}
+	return res
+}
+
+func (c *Collector) collectGrok() engineResult {
+	res := engineResult{tokens: map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0}}
+	dir := filepath.Join(c.home, ".grok", "agent-host-daemon", "projects")
+	nowMs := time.Now().UnixMilli()
+	skipGrokDirs := map[string]bool{"subagents": true, "assets": true, "terminals": true}
+	files := c.findRecentFiles(dir, ".jsonl", 4, 12, skipGrokDirs)
+
+	for _, f := range files {
+		entries := parseJSONLines(readTail(f.path, 240*1024))
+		if len(entries) == 0 {
+			continue
+		}
+		id := strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
+		title := "Grok " + id[:min(6, len(id))]
+		lastMs := f.mtimeMs
+		lastAction := "就绪"
+		sessTok := 0
+
+		for _, e := range entries {
+			role := strVal(e["role"])
+			msg, _ := e["message"].(map[string]any)
+			blocks, _ := msg["content"].([]any)
+			if role == "user" {
+				var sb strings.Builder
+				for _, bi := range blocks {
+					if b, ok := bi.(map[string]any); ok {
+						sb.WriteString(strVal(b["text"]) + " ")
+					}
+				}
+				txt := sb.String()
+				if ct := cleanText(txt, 38); ct != "" {
+					title = ct
+				}
+				est := len(txt) / 3
+				sessTok += est
+				if isToday(lastMs) {
+					res.tokens["input"] += est
+					res.tokens["total"] += est
+				}
+				if isThisMonth(lastMs) {
+					res.tokens["cycleTotal"] += est
+				}
+			} else if role == "assistant" {
+				for _, bi := range blocks {
+					b, _ := bi.(map[string]any)
+					bt := strVal(b["type"])
+					if bt == "tool_use" {
+						lastAction = formatTool(strVal(b["name"]), b["input"])
+						res.feed = append(res.feed, map[string]any{"ts": lastMs, "engine": "grok", "kind": "tool", "text": lastAction})
+					} else if bt == "text" {
+						txt := strVal(b["text"])
+						if ct := cleanText(txt, 96); ct != "" {
+							lastAction = ct
+							res.feed = append(res.feed, map[string]any{"ts": lastMs, "engine": "grok", "kind": "reply", "text": ct})
+						}
+						est := len(txt) / 3
+						sessTok += est
+						if isToday(lastMs) {
+							res.tokens["output"] += est
+							res.tokens["total"] += est
+						}
+						if isThisMonth(lastMs) {
+							res.tokens["cycleTotal"] += est
+						}
+						if nowMs-lastMs < 60_000 {
+							res.recent = append(res.recent, est)
+						}
+					}
+				}
+			}
+		}
+
+		grokExplicit := ""
+		if last := entries[len(entries)-1]; strVal(last["role"]) == "assistant" {
+			msg, _ := last["message"].(map[string]any)
+			blocks, _ := msg["content"].([]any)
+			hasTool, hasText := false, false
+			for _, bi := range blocks {
+				if b, ok := bi.(map[string]any); ok {
+					bt := strVal(b["type"])
+					if bt == "tool_use" {
+						hasTool = true
+					} else if bt == "text" && strings.TrimSpace(strVal(b["text"])) != "" {
+						hasText = true
+					}
+				}
+			}
+			if !hasTool && hasText {
+				grokExplicit = "done"
+			}
+		}
+
+		res.sessions = append(res.sessions, map[string]any{
+			"id": "grok-" + id, "engine": "grok", "engineLabel": "Grok Build",
+			"title": title, "model": "Grok", "status": inferStatus(lastMs, grokExplicit),
+			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+		})
+	}
+	return res
+}
+
+func (c *Collector) collectDeepSeek() engineResult {
+	res := engineResult{tokens: map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0}}
+	dir := filepath.Join(c.home, ".dsh", "storages", "session_projcache", "sessions")
+	nowMs := time.Now().UnixMilli()
+
+	for _, f := range c.findRecentFiles(dir, ".json", 1, 16, nil) {
+		raw, err := os.ReadFile(f.path)
+		if err != nil {
+			continue
+		}
+		var root map[string]any
+		if json.Unmarshal(raw, &root) != nil {
+			continue
+		}
+		rec, _ := root["record"].(map[string]any)
+		rows, _ := rec["rows"].(map[string]any)
+		if rows == nil {
+			continue
+		}
+		getRowVal := func(k string) any {
+			if r, ok := rows[k].(map[string]any); ok {
+				return r["val"]
+			}
+			return nil
+		}
+		if meta, ok := getRowVal("sessionListMetadata").(map[string]any); ok {
+			if b, ok := meta["blank"].(bool); ok && b {
+				continue
+			}
+		}
+		if sub, ok := getRowVal("subagent").(map[string]any); ok && len(sub) > 0 {
+			continue
+		}
+
+		id := strings.TrimSuffix(filepath.Base(f.path), ".json")
+		title := cleanText(strVal(getRowVal("title")), 36)
+		if title == "" {
+			title = "DeepSeek " + id[:min(6, len(id))]
+		}
+		model := "DeepSeek"
+		if ms, ok := getRowVal("modelSelection").(map[string]any); ok {
+			if lu, ok := ms["lastUsed"].(map[string]any); ok {
+				if m := strVal(lu["model"]); m != "" {
+					model = m
+				}
+			}
+		}
+
+		lastMs := f.mtimeMs
+		sessTok := 0
+		if tu, ok := getRowVal("tokenUsage").(map[string]any); ok {
+			if totals, ok := tu["totals"].(map[string]any); ok {
+				inp := intVal(totals["uncachedInputTokens"])
+				out := intVal(totals["outputTokens"])
+				cache := intVal(totals["cacheReadTokens"])
+				sessTok = inp + out
+				if isToday(lastMs) {
+					res.tokens["input"] += inp
+					res.tokens["output"] += out
+					res.tokens["cache"] += cache
+					res.tokens["total"] += inp + out
+				}
+				if isThisWeek(lastMs) {
+					res.tokens["cycleTotal"] += inp + out
+				}
+			}
+			if nowMs-lastMs < 60_000 {
+				if last, ok := tu["last"].(map[string]any); ok {
+					if b, ok := last["buckets"].(map[string]any); ok {
+						res.recent = append(res.recent, intVal(b["uncachedInputTokens"])+intVal(b["outputTokens"]))
+					}
+				}
+			}
+		}
+
+		tb, _ := getRowVal("turnBoundary").(map[string]any)
+		stats, _ := getRowVal("sessionStats").(map[string]any)
+		turnOpen := (tb != nil && tb["openTurnStartSeq"] != nil) || (stats != nil && stats["openStep"] != nil)
+		explicit := "done"
+		if turnOpen {
+			explicit = "working"
+		}
+		turns := intVal(stats["turns"])
+		steps := intVal(stats["steps"])
+		lastAction := fmt.Sprintf("已完成 · 共 %d 轮 / %d 步", turns, steps)
+		if turnOpen {
+			lastAction = fmt.Sprintf("执行中 · 第 %d 轮", max(1, turns))
+		}
+
+		res.feed = append(res.feed, map[string]any{"ts": lastMs, "engine": "deepseek", "kind": "reply", "text": title + " · " + lastAction})
+		res.sessions = append(res.sessions, map[string]any{
+			"id": "dsh-" + id, "engine": "deepseek", "engineLabel": "DeepSeek",
+			"title": title, "model": model, "status": inferStatus(lastMs, explicit),
+			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+		})
+	}
+	return res
+}
+
+func (c *Collector) buildSnapshot() []byte {
+	agy := c.collectAntigravity()
+	cdx := c.collectCodex()
+	cld := c.collectClaude()
+	grk := c.collectGrok()
+	dsh := c.collectDeepSeek()
+
+	allSess := append(append(append(append(agy.sessions, cdx.sessions...), cld.sessions...), grk.sessions...), dsh.sessions...)
+	sort.Slice(allSess, func(i, j int) bool {
+		return allSess[i]["lastActivityAt"].(int64) > allSess[j]["lastActivityAt"].(int64)
+	})
+	if len(allSess) > 24 {
+		allSess = allSess[:24]
+	}
+
+	var alerts []map[string]any
+	nowMs := time.Now().UnixMilli()
+	for _, s := range allSess {
+		id := strVal(s["id"])
+		st := strVal(s["status"])
+		actMs, _ := s["lastActivityAt"].(int64)
+		if prev, ok := c.prevStatus[id]; ok && prev != st {
+			cooledDown := (nowMs - c.lastAlertTime[id]) > 180_000
+			if prev == "working" && st == "done" && cooledDown && actMs > c.lastAlertedActivity[id] {
+				c.lastAlertTime[id] = nowMs
+				c.lastAlertedActivity[id] = actMs
+				alerts = append(alerts, map[string]any{"id": fmt.Sprintf("%s-%d", id, nowMs), "type": "done", "engine": s["engine"], "title": s["title"], "ts": nowMs})
+			} else if st == "waiting" && cooledDown {
+				c.lastAlertTime[id] = nowMs
+				alerts = append(alerts, map[string]any{"id": fmt.Sprintf("%s-%d", id, nowMs), "type": "waiting", "engine": s["engine"], "title": s["title"], "ts": nowMs})
+			}
+		}
+		c.prevStatus[id] = st
+	}
+
+	allFeed := append(append(append(append(agy.feed, cdx.feed...), cld.feed...), grk.feed...), dsh.feed...)
+	sort.Slice(allFeed, func(i, j int) bool {
+		return allFeed[i]["ts"].(int64) > allFeed[j]["ts"].(int64)
+	})
+	if len(allFeed) > 30 {
+		allFeed = allFeed[:30]
+	}
+
+	totalToday := agy.tokens["total"] + cdx.tokens["total"] + cld.tokens["total"] + grk.tokens["total"] + dsh.tokens["total"]
+	cacheToday := agy.tokens["cache"] + cdx.tokens["cache"] + cld.tokens["cache"] + dsh.tokens["cache"]
+	burn := 0
+	for _, v := range append(append(append(append(agy.recent, cdx.recent...), cld.recent...), grk.recent...), dsh.recent...) {
+		burn += v
+	}
+
+	bucket := time.Now().Unix() / 15
+	if bucket != c.lastBucket {
+		c.burnHist = append(c.burnHist[1:], burn)
+		c.lastBucket = bucket
+	} else {
+		c.burnHist[len(c.burnHist)-1] = burn
+	}
+
+	wCount, waitCount, dCount := 0, 0, 0
+	for _, s := range allSess {
+		switch strVal(s["status"]) {
+		case "working":
+			wCount++
+		case "waiting":
+			waitCount++
+		case "done":
+			dCount++
+		}
+	}
+	gState := "idle"
+	if waitCount > 0 {
+		gState = "waiting"
+	} else if wCount > 0 {
+		gState = "working"
+	} else if dCount > 0 {
+		gState = "done"
+	}
+
+	cpuPct, memPct := getWinSystemMetrics()
+	summary := map[string]any{
+		"totalTokensToday": totalToday,
+		"totalCacheToday":  cacheToday,
+		"burnRatePerMin":   burn,
+		"burnHistory":      c.burnHist,
+		"weekResetAt":      nextWeekResetMs(),
+		"monthResetAt":     nextMonthResetMs(),
+		"engines": map[string]any{
+			"antigravity": agy.tokens,
+			"codex":       cdx.tokens,
+			"claude":      cld.tokens,
+			"grok":        grk.tokens,
+			"deepseek":    dsh.tokens,
+		},
+	}
+	if cdx.rateLimit != nil {
+		summary["codexRateLimit"] = cdx.rateLimit
+	}
+
+	root := map[string]any{
+		"ts":          nowMs,
+		"globalState": gState,
+		"counts":      map[string]any{"working": wCount, "waiting": waitCount, "done": dCount, "total": len(allSess)},
+		"summary":     summary,
+		"system":      map[string]any{"cpuPct": cpuPct, "memPct": memPct},
+		"sessions":    allSess,
+		"feed":        allFeed,
+		"alerts":      alerts,
+	}
+	b, _ := json.Marshal(root)
+	return b
+}
+
+func main() {
+	addr := fmt.Sprintf("127.0.0.1:%d", defaultPort)
+	url := fmt.Sprintf("http://%s/", addr)
+
+	// Single-instance check: if already running, just open the frameless window and exit
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		launchFramelessWindow(url)
+		return
+	}
+
+	collector := newCollector()
+	var mu sync.RWMutex
+	latest := collector.buildSnapshot()
+	clients := map[chan []byte]struct{}{}
+
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			snap := collector.buildSnapshot()
+			mu.Lock()
+			latest = snap
+			for ch := range clients {
+				select {
+				case ch <- snap:
+				default:
+				}
+			}
+			mu.Unlock()
+		}
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(embeddedHTML)
+	})
+	mux.HandleFunc("/api/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		mu.RLock()
+		b := latest
+		mu.RUnlock()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/api/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			return
+		}
+		ch := make(chan []byte, 4)
+		mu.Lock()
+		initData := latest
+		clients[ch] = struct{}{}
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			delete(clients, ch)
+			mu.Unlock()
+		}()
+
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", initData)
+		flusher.Flush()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case msg := <-ch:
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", msg)
+				flusher.Flush()
+			}
+		}
+	})
+	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var body struct {
+				AutoStart *bool `json:"autoStart"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.AutoStart != nil {
+				setWinAutoStart(*body.AutoStart)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"autoStart": isWinAutoStartEnabled()})
+	})
+	mux.HandleFunc("/api/quit", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			os.Exit(0)
+		}()
+	})
+
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		launchFramelessWindow(url)
+	}()
+
+	_ = http.Serve(ln, mux)
+}
