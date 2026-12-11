@@ -507,6 +507,8 @@ func (c *Collector) collectCodex() engineResult {
 		lastMs := f.mtimeMs
 		lastAction := "运行中"
 		sessTok := 0
+		pendingWait := false
+		taskDone := false
 
 		for _, e := range entries {
 			ts := parseTsMs(e["timestamp"], f.mtimeMs)
@@ -545,7 +547,8 @@ func (c *Collector) collectCodex() engineResult {
 					sessTok = intVal(ttu["total_tokens"])
 				}
 			case "event_msg":
-				if strVal(p["type"]) == "token_count" {
+				pt := strVal(p["type"])
+				if pt == "token_count" {
 					if rls, ok := p["rate_limits"].(map[string]any); ok {
 						if pri, ok := rls["primary"].(map[string]any); ok && ts >= rlTs {
 							rlTs = ts
@@ -559,6 +562,13 @@ func (c *Collector) collectCodex() engineResult {
 							res.rateLimit = rl
 						}
 					}
+				} else if pt == "task_complete" || pt == "turn_aborted" {
+					pendingWait = false
+					taskDone = true
+				} else if pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input" || pt == "elicitation_request" {
+					pendingWait = true
+					taskDone = false
+					lastAction = "⚠️ 等待你审批/确认操作"
 				}
 			case "response_item":
 				if isSubagent {
@@ -566,24 +576,44 @@ func (c *Collector) collectCodex() engineResult {
 				}
 				pt := strVal(p["type"])
 				if pt == "custom_tool_call" || pt == "function_call" {
-					inp := p["input"]
-					if inp == nil {
-						inp = p["arguments"]
-					}
-					lastAction = formatTool(strVal(p["name"]), inp)
-					res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "tool", "text": lastAction})
-				} else if pt == "message" && strVal(p["role"]) == "assistant" {
-					if arr, ok := p["content"].([]any); ok {
-						var sb strings.Builder
-						for _, item := range arr {
-							if m, ok := item.(map[string]any); ok {
-								sb.WriteString(strVal(m["text"]))
-								sb.WriteByte(' ')
-							}
+					nm := strVal(p["name"])
+					lowerNm := strings.ToLower(nm)
+					taskDone = false
+					if strings.Contains(lowerNm, "user_input") || strings.Contains(lowerNm, "ask_user") {
+						pendingWait = true
+						lastAction = "⚠️ 等待你选择/确认"
+						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "tool", "text": lastAction})
+					} else if lowerNm == "sleep" || lowerNm == "wait" {
+						// keep pendingWait intact while Codex sleeps
+					} else {
+						pendingWait = false
+						inp := p["input"]
+						if inp == nil {
+							inp = p["arguments"]
 						}
-						if ct := cleanText(sb.String(), 96); ct != "" {
-							lastAction = ct
-							res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "reply", "text": ct})
+						lastAction = formatTool(nm, inp)
+						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "tool", "text": lastAction})
+					}
+				} else if pt == "message" {
+					role := strVal(p["role"])
+					if role == "user" {
+						pendingWait = false
+						taskDone = false
+					} else if role == "assistant" {
+						if arr, ok := p["content"].([]any); ok {
+							var sb strings.Builder
+							for _, item := range arr {
+								if m, ok := item.(map[string]any); ok {
+									sb.WriteString(strVal(m["text"]))
+									sb.WriteByte(' ')
+								}
+							}
+							if ct := cleanText(sb.String(), 96); ct != "" {
+								if !pendingWait {
+									lastAction = ct
+								}
+								res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "reply", "text": ct})
+							}
 						}
 					}
 				}
@@ -600,25 +630,10 @@ func (c *Collector) collectCodex() engineResult {
 		seenThread[threadId] = true
 
 		codexExplicit := ""
-		if last := entries[len(entries)-1]; strVal(last["type"]) == "event_msg" {
-			if lp, ok := last["payload"].(map[string]any); ok {
-				pt := strVal(lp["type"])
-				if pt == "task_complete" || pt == "turn_aborted" {
-					codexExplicit = "done"
-				} else if pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input" || pt == "elicitation_request" {
-					codexExplicit = "waiting"
-					lastAction = "⚠️ 等待你审批/确认操作"
-				}
-			}
-		} else if strVal(last["type"]) == "response_item" {
-			if lp, ok := last["payload"].(map[string]any); ok {
-				pt := strVal(lp["type"])
-				nm := strings.ToLower(strVal(lp["name"]))
-				if (pt == "function_call" || pt == "custom_tool_call") && (strings.Contains(nm, "user_input") || strings.Contains(nm, "ask_user")) {
-					codexExplicit = "waiting"
-					lastAction = "⚠️ 等待你的回复"
-				}
-			}
+		if pendingWait {
+			codexExplicit = "waiting"
+		} else if taskDone {
+			codexExplicit = "done"
 		}
 
 		res.sessions = append(res.sessions, map[string]any{

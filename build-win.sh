@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WIN_DIR="${ROOT_DIR}/windows"
 DIST_DIR="${ROOT_DIR}/dist"
-VERSION="1.0.2"
+VERSION="1.0.3"
 EXE_NAME="AI-Cockpit-${VERSION}-win64.exe"
 EXE_PATH="${DIST_DIR}/${EXE_NAME}"
 ZIP_PATH="${DIST_DIR}/AI-Cockpit-${VERSION}-win64.zip"

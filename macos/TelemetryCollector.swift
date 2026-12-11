@@ -421,6 +421,8 @@ final class TelemetryCollector {
             var fIn = 0, fCache = 0, fOut = 0, fTot = 0
             var fFeed: [[String: Any]] = []
             var fRateLimit: [String: Any]? = nil
+            var pendingWait = false
+            var taskDone = false
 
             for e in entries {
                 let ts = parseTsMs(e["timestamp"], fallback: f.mtimeMs)
@@ -444,55 +446,66 @@ final class TelemetryCollector {
                     if let ttu = p["thread_token_usage"] as? [String: Any] {
                         sessTok = intVal(ttu["total_tokens"])
                     }
-                } else if type == "event_msg", (p["type"] as? String) == "token_count" {
-                    if let rls = p["rate_limits"] as? [String: Any],
-                       let pri = rls["primary"] as? [String: Any] {
-                        var rlObj: [String: Any] = [
-                            "usedPercent": (pri["used_percent"] as? NSNumber)?.doubleValue ?? 0,
-                            "windowMinutes": intVal(pri["window_minutes"])
-                        ]
-                        if let ra = (pri["resets_at"] as? NSNumber)?.doubleValue { rlObj["resetsAt"] = ra * 1000.0 }
-                        fRateLimit = rlObj
-                        if ts >= rlTs { rlTs = ts; rateLimit = rlObj }
+                } else if type == "event_msg" {
+                    let pt = p["type"] as? String ?? ""
+                    if pt == "token_count" {
+                        if let rls = p["rate_limits"] as? [String: Any],
+                           let pri = rls["primary"] as? [String: Any] {
+                            var rlObj: [String: Any] = [
+                                "usedPercent": (pri["used_percent"] as? NSNumber)?.doubleValue ?? 0,
+                                "windowMinutes": intVal(pri["window_minutes"])
+                            ]
+                            if let ra = (pri["resets_at"] as? NSNumber)?.doubleValue { rlObj["resetsAt"] = ra * 1000.0 }
+                            fRateLimit = rlObj
+                            if ts >= rlTs { rlTs = ts; rateLimit = rlObj }
+                        }
+                    } else if pt == "task_complete" || pt == "turn_aborted" {
+                        pendingWait = false
+                        taskDone = true
+                    } else if pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input" || pt == "elicitation_request" {
+                        pendingWait = true
+                        taskDone = false
+                        lastAction = "⚠️ 等待你审批/确认操作"
                     }
                 } else if type == "response_item", !isSubagent {
                     let pt = p["type"] as? String ?? ""
                     if pt == "custom_tool_call" || pt == "function_call" {
                         let name = p["name"] as? String ?? "tool"
-                        lastAction = formatTool(name, p["input"] ?? p["arguments"])
-                        fFeed.append(["ts": ts, "engine": "codex", "kind": "tool", "text": lastAction])
-                    } else if pt == "message", (p["role"] as? String) == "assistant",
-                              let arr = p["content"] as? [[String: Any]] {
-                        let joined = arr.compactMap { $0["text"] as? String }.joined(separator: " ")
-                        let cleaned = cleanText(joined, maxLen: 96)
-                        if !cleaned.isEmpty {
-                            lastAction = cleaned
-                            fFeed.append(["ts": ts, "engine": "codex", "kind": "reply", "text": cleaned])
+                        let lowerName = name.lowercased()
+                        taskDone = false
+                        if lowerName.contains("user_input") || lowerName.contains("ask_user") {
+                            pendingWait = true
+                            lastAction = "⚠️ 等待你选择/确认"
+                            fFeed.append(["ts": ts, "engine": "codex", "kind": "tool", "text": lastAction])
+                        } else if lowerName == "sleep" || lowerName == "wait" {
+                            // Keep pendingWait intact while Codex sleeps waiting for user answer
+                        } else {
+                            pendingWait = false
+                            lastAction = formatTool(name, p["input"] ?? p["arguments"])
+                            fFeed.append(["ts": ts, "engine": "codex", "kind": "tool", "text": lastAction])
+                        }
+                    } else if pt == "message" {
+                        let role = p["role"] as? String ?? ""
+                        if role == "user" {
+                            pendingWait = false
+                            taskDone = false
+                        } else if role == "assistant", let arr = p["content"] as? [[String: Any]] {
+                            let joined = arr.compactMap { $0["text"] as? String }.joined(separator: " ")
+                            let cleaned = cleanText(joined, maxLen: 96)
+                            if !cleaned.isEmpty {
+                                if !pendingWait { lastAction = cleaned }
+                                fFeed.append(["ts": ts, "engine": "codex", "kind": "reply", "text": cleaned])
+                            }
                         }
                     }
                 }
             }
 
             var codexExplicit: String? = nil
-            if let last = entries.last {
-                let lt = last["type"] as? String ?? ""
-                let lp = last["payload"] as? [String: Any] ?? [:]
-                if lt == "event_msg" {
-                    let pt = lp["type"] as? String ?? ""
-                    if pt == "task_complete" || pt == "turn_aborted" {
-                        codexExplicit = "done"
-                    } else if pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input" || pt == "elicitation_request" {
-                        codexExplicit = "waiting"
-                        lastAction = "⚠️ 等待你审批/确认操作"
-                    }
-                } else if lt == "response_item" {
-                    let pt = lp["type"] as? String ?? ""
-                    let name = (lp["name"] as? String ?? "").lowercased()
-                    if (pt == "function_call" || pt == "custom_tool_call") && (name.contains("user_input") || name.contains("ask_user")) {
-                        codexExplicit = "waiting"
-                        lastAction = "⚠️ 等待你的回复"
-                    }
-                }
+            if pendingWait {
+                codexExplicit = "waiting"
+            } else if taskDone {
+                codexExplicit = "done"
             }
 
             let trimmedFeed = Array(fFeed.suffix(8))
