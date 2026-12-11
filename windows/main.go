@@ -415,8 +415,16 @@ func (c *Collector) collectAntigravity() engineResult {
 				lastAction = "等待你的选择/确认"
 			}
 		}
-		if strVal(entries[len(entries)-1]["status"]) == "RUNNING" {
+		lastE := entries[len(entries)-1]
+		lSt := strings.ToUpper(strVal(lastE["status"]))
+		lTp := strings.ToUpper(strVal(lastE["type"]))
+		if lSt == "WAITING" || lSt == "PENDING_APPROVAL" || (strings.Contains(lTp, "ASK") && lSt != "DONE") {
+			explicit = "waiting"
+			lastAction = "⚠️ 等待你的确认或选择"
+		} else if lSt == "RUNNING" {
 			explicit = "working"
+		} else if lSt == "DONE" && explicit == "waiting" {
+			explicit = ""
 		}
 		res.sessions = append(res.sessions, map[string]any{
 			"id": "agy-" + it.id, "engine": "antigravity", "engineLabel": "Antigravity",
@@ -597,6 +605,18 @@ func (c *Collector) collectCodex() engineResult {
 				pt := strVal(lp["type"])
 				if pt == "task_complete" || pt == "turn_aborted" {
 					codexExplicit = "done"
+				} else if pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input" || pt == "elicitation_request" {
+					codexExplicit = "waiting"
+					lastAction = "⚠️ 等待你审批/确认操作"
+				}
+			}
+		} else if strVal(last["type"]) == "response_item" {
+			if lp, ok := last["payload"].(map[string]any); ok {
+				pt := strVal(lp["type"])
+				nm := strings.ToLower(strVal(lp["name"]))
+				if (pt == "function_call" || pt == "custom_tool_call") && (strings.Contains(nm, "user_input") || strings.Contains(nm, "ask_user")) {
+					codexExplicit = "waiting"
+					lastAction = "⚠️ 等待你的回复"
 				}
 			}
 		}
@@ -703,13 +723,23 @@ func (c *Collector) collectClaude() engineResult {
 		} else if strVal(last["type"]) == "assistant" {
 			if m, ok := last["message"].(map[string]any); ok {
 				blocks, _ := m["content"].([]any)
-				hasTool := false
+				hasTool, hasAsk := false, false
 				for _, bi := range blocks {
 					if b, ok := bi.(map[string]any); ok && strVal(b["type"]) == "tool_use" {
 						hasTool = true
+						nm := strings.ToLower(strVal(b["name"]))
+						if strings.Contains(nm, "ask") || strings.Contains(nm, "question") {
+							hasAsk = true
+						}
 					}
 				}
-				if strVal(m["stop_reason"]) == "end_turn" || (!hasTool && len(blocks) > 0) {
+				if hasAsk {
+					claudeExplicit = "waiting"
+					lastAction = "⚠️ 等待你的回答"
+				} else if hasTool && (nowMs-lastMs) > 10_000 && (nowMs-lastMs) < 300_000 {
+					claudeExplicit = "waiting"
+					lastAction = "⚠️ 等待你批准工具执行"
+				} else if strVal(m["stop_reason"]) == "end_turn" || (!hasTool && len(blocks) > 0) {
 					claudeExplicit = "done"
 				}
 			}
@@ -800,18 +830,25 @@ func (c *Collector) collectGrok() engineResult {
 		if last := entries[len(entries)-1]; strVal(last["role"]) == "assistant" {
 			msg, _ := last["message"].(map[string]any)
 			blocks, _ := msg["content"].([]any)
-			hasTool, hasText := false, false
+			hasTool, hasText, hasAsk := false, false, false
 			for _, bi := range blocks {
 				if b, ok := bi.(map[string]any); ok {
 					bt := strVal(b["type"])
 					if bt == "tool_use" {
 						hasTool = true
+						nm := strings.ToLower(strVal(b["name"]))
+						if strings.Contains(nm, "ask") || strings.Contains(nm, "question") || strings.Contains(nm, "user_input") {
+							hasAsk = true
+						}
 					} else if bt == "text" && strings.TrimSpace(strVal(b["text"])) != "" {
 						hasText = true
 					}
 				}
 			}
-			if !hasTool && hasText {
+			if hasAsk {
+				grokExplicit = "waiting"
+				lastAction = "⚠️ 等待你的确认或回答"
+			} else if !hasTool && hasText {
 				grokExplicit = "done"
 			}
 		}
@@ -902,15 +939,27 @@ func (c *Collector) collectDeepSeek() engineResult {
 
 		tb, _ := getRowVal("turnBoundary").(map[string]any)
 		stats, _ := getRowVal("sessionStats").(map[string]any)
+		hasActiveQ := false
+		if uq, ok := getRowVal("userQuestions").(map[string]any); ok {
+			if qs, ok := uq["questions"].(map[string]any); ok {
+				if act, ok := qs["active"].([]any); ok && len(act) > 0 {
+					hasActiveQ = true
+				}
+			}
+		}
 		turnOpen := (tb != nil && tb["openTurnStartSeq"] != nil) || (stats != nil && stats["openStep"] != nil)
 		explicit := "done"
-		if turnOpen {
+		if hasActiveQ {
+			explicit = "waiting"
+		} else if turnOpen {
 			explicit = "working"
 		}
 		turns := intVal(stats["turns"])
 		steps := intVal(stats["steps"])
 		lastAction := fmt.Sprintf("已完成 · 共 %d 轮 / %d 步", turns, steps)
-		if turnOpen {
+		if hasActiveQ {
+			lastAction = "⚠️ 等待你的确认/回答"
+		} else if turnOpen {
 			lastAction = fmt.Sprintf("执行中 · 第 %d 轮", max(1, turns))
 		}
 

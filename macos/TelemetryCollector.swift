@@ -308,7 +308,18 @@ final class TelemetryCollector {
                     lastAction = "等待你的选择/确认"
                 }
             }
-            if let last = entries.last, (last["status"] as? String) == "RUNNING" { explicit = "working" }
+            if let last = entries.last {
+                let lStatus = (last["status"] as? String ?? "").uppercased()
+                let lType = (last["type"] as? String ?? "").uppercased()
+                if lStatus == "WAITING" || lStatus == "PENDING_APPROVAL" || (lType.contains("ASK") && lStatus != "DONE") {
+                    explicit = "waiting"
+                    lastAction = "⚠️ 等待你的确认或选择"
+                } else if lStatus == "RUNNING" {
+                    explicit = "working"
+                } else if lStatus == "DONE" && explicit == "waiting" {
+                    explicit = nil
+                }
+            }
 
             let trimmedFeed = Array(fFeed.suffix(8))
             let sessObj: [String: Any] = [
@@ -463,10 +474,25 @@ final class TelemetryCollector {
             }
 
             var codexExplicit: String? = nil
-            if let last = entries.last, (last["type"] as? String) == "event_msg",
-               let lp = last["payload"] as? [String: Any] {
-                let pt = lp["type"] as? String ?? ""
-                if pt == "task_complete" || pt == "turn_aborted" { codexExplicit = "done" }
+            if let last = entries.last {
+                let lt = last["type"] as? String ?? ""
+                let lp = last["payload"] as? [String: Any] ?? [:]
+                if lt == "event_msg" {
+                    let pt = lp["type"] as? String ?? ""
+                    if pt == "task_complete" || pt == "turn_aborted" {
+                        codexExplicit = "done"
+                    } else if pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input" || pt == "elicitation_request" {
+                        codexExplicit = "waiting"
+                        lastAction = "⚠️ 等待你审批/确认操作"
+                    }
+                } else if lt == "response_item" {
+                    let pt = lp["type"] as? String ?? ""
+                    let name = (lp["name"] as? String ?? "").lowercased()
+                    if (pt == "function_call" || pt == "custom_tool_call") && (name.contains("user_input") || name.contains("ask_user")) {
+                        codexExplicit = "waiting"
+                        lastAction = "⚠️ 等待你的回复"
+                    }
+                }
             }
 
             let trimmedFeed = Array(fFeed.suffix(8))
@@ -582,8 +608,20 @@ final class TelemetryCollector {
                 else if lt == "assistant", let m = last["message"] as? [String: Any] {
                     let sr = m["stop_reason"] as? String ?? ""
                     let blocks = m["content"] as? [[String: Any]] ?? []
-                    let hasTool = blocks.contains { ($0["type"] as? String) == "tool_use" }
-                    if sr == "end_turn" || (!hasTool && !blocks.isEmpty) { claudeExplicit = "done" }
+                    let toolBlocks = blocks.filter { ($0["type"] as? String) == "tool_use" }
+                    let hasAsk = toolBlocks.contains {
+                        let n = ($0["name"] as? String ?? "").lowercased()
+                        return n.contains("ask") || n.contains("question")
+                    }
+                    if hasAsk {
+                        claudeExplicit = "waiting"
+                        lastAction = "⚠️ 等待你的回答"
+                    } else if !toolBlocks.isEmpty && (nowMs - lastMs) > 10_000 && (nowMs - lastMs) < 300_000 {
+                        claudeExplicit = "waiting"
+                        lastAction = "⚠️ 等待你批准工具执行"
+                    } else if sr == "end_turn" || (toolBlocks.isEmpty && !blocks.isEmpty) {
+                        claudeExplicit = "done"
+                    }
                 }
             }
 
@@ -674,9 +712,18 @@ final class TelemetryCollector {
             if let last = entries.last, (last["role"] as? String) == "assistant" {
                 let msg = last["message"] as? [String: Any] ?? [:]
                 let blocks = msg["content"] as? [[String: Any]] ?? []
-                let hasTool = blocks.contains { ($0["type"] as? String) == "tool_use" }
+                let toolBlocks = blocks.filter { ($0["type"] as? String) == "tool_use" }
+                let hasAsk = toolBlocks.contains {
+                    let n = ($0["name"] as? String ?? "").lowercased()
+                    return n.contains("ask") || n.contains("question") || n.contains("user_input")
+                }
                 let hasText = blocks.contains { ($0["type"] as? String) == "text" && !((($0["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
-                if !hasTool && hasText { grokExplicit = "done" }
+                if hasAsk {
+                    grokExplicit = "waiting"
+                    lastAction = "⚠️ 等待你的确认或回答"
+                } else if toolBlocks.isEmpty && hasText {
+                    grokExplicit = "done"
+                }
             }
 
             let trimmedFeed = Array(fFeed.suffix(8))
@@ -746,12 +793,14 @@ final class TelemetryCollector {
 
             let tb = (rows["turnBoundary"] as? [String: Any])?["val"] as? [String: Any]
             let stats = (rows["sessionStats"] as? [String: Any])?["val"] as? [String: Any]
+            let uq = (rows["userQuestions"] as? [String: Any])?["val"] as? [String: Any]
+            let activeQs = (uq?["questions"] as? [String: Any])?["active"] as? [Any] ?? []
             let turnOpen = (tb?["openTurnStartSeq"] != nil && !(tb?["openTurnStartSeq"] is NSNull))
                 || (stats?["openStep"] != nil && !(stats?["openStep"] is NSNull))
-            let explicit = turnOpen ? "working" : "done"
+            let explicit = !activeQs.isEmpty ? "waiting" : (turnOpen ? "working" : "done")
             let turns = intVal(stats?["turns"])
             let steps = intVal(stats?["steps"])
-            let lastAction = turnOpen ? "执行中 · 第 \(max(1, turns)) 轮" : "已完成 · 共 \(turns) 轮 / \(steps) 步"
+            let lastAction = !activeQs.isEmpty ? "⚠️ 等待你的确认/回答" : (turnOpen ? "执行中 · 第 \(max(1, turns)) 轮" : "已完成 · 共 \(turns) 轮 / \(steps) 步")
 
             feed.append(["ts": lastMs, "engine": "deepseek", "kind": "reply", "text": "\(title) · \(lastAction)"])
             sessions.append([

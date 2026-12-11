@@ -631,6 +631,14 @@
       background: var(--blue);
       color: #fff;
     }
+    .f-pill.has-wait {
+      background: rgba(245, 158, 11, 0.22);
+      color: var(--amber);
+    }
+    .f-pill.has-wait.active {
+      background: var(--amber);
+      color: #fff;
+    }
     body.theme-cyber .f-pill.active { color: #03060e; }
 
     .wave-card {
@@ -1087,7 +1095,7 @@
 
       <div class="set-row">
         <div>
-          <div class="set-label">版本与自动更新 · <span id="verLabel">v1.0.1</span></div>
+          <div class="set-label">版本与自动更新 · <span id="verLabel">v1.0.2</span></div>
           <div id="updateStatus" class="set-desc">GitHub: Luca-su02/ai-cockpit</div>
         </div>
         <div class="choice-pills">
@@ -1176,6 +1184,7 @@
           <span class="card-kicker">AI 心跳与任务队列</span>
           <div class="filter-pills">
             <button id="fAll" class="f-pill active" onclick="setTaskFilter('all')">全部 0</button>
+            <button id="fWait" class="f-pill" onclick="setTaskFilter('waiting')">等确认 0</button>
             <button id="fWork" class="f-pill" onclick="setTaskFilter('working')">运行中 0</button>
           </div>
         </div>
@@ -1239,7 +1248,7 @@
   </div>
 
   <script>
-    const APP_VERSION = '1.0.1';
+    const APP_VERSION = '1.0.2';
     const GITHUB_REPO = 'Luca-su02/ai-cockpit';
     let latestRelease = null;
     let state = null;
@@ -1377,6 +1386,7 @@
     function setTaskFilter(f) {
       taskFilter = f;
       document.getElementById('fAll').classList.toggle('active', f === 'all');
+      document.getElementById('fWait').classList.toggle('active', f === 'waiting');
       document.getElementById('fWork').classList.toggle('active', f === 'working');
       if (state) renderSessions(state);
     }
@@ -1575,9 +1585,11 @@
 
     function renderSessions(data) {
       const all = data.sessions || [];
-      const filtered = taskFilter === 'working'
-        ? all.filter((s) => s.status === 'working' || s.status === 'waiting')
-        : all;
+      const filtered = taskFilter === 'waiting'
+        ? all.filter((s) => s.status === 'waiting')
+        : taskFilter === 'working'
+          ? all.filter((s) => s.status === 'working' || s.status === 'waiting')
+          : all;
 
       const el = document.getElementById('sessStack');
       const prevScroll = el.scrollTop;
@@ -1641,6 +1653,9 @@
       renderEngineGrid(data);
 
       document.getElementById('fAll').textContent = `全部 ${(data.sessions || []).length}`;
+      const fWait = document.getElementById('fWait');
+      fWait.textContent = `等确认 ${data.counts.waiting || 0}`;
+      fWait.classList.toggle('has-wait', (data.counts.waiting || 0) > 0);
       document.getElementById('fWork').textContent = `运行中 ${data.counts.working}`;
       document.getElementById('pxStatusChip').textContent = `${data.counts.working} 位 AI 正在编码`;
       document.getElementById('pxActive').textContent = String(data.counts.working);
