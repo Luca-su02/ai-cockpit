@@ -12,17 +12,12 @@
 
 ## 快速安装
 
-前往 [Releases](https://github.com/Luca-su02/ai-cockpit/releases/latest) 下载对应平台的最新安装包：
+前往 [Releases 最新版本](https://github.com/Luca-su02/ai-cockpit/releases/latest) 直接按系统二选一下载：
 
-### macOS（Apple Silicon & Intel，macOS 13.0+）
-1. 下载 `AI-Cockpit-*-universal.dmg`，将 `AI Cockpit.app` 拖入「应用程序」。
-2. 首次打开如遇系统提示“无法验证开发者”，终端执行一行解除隔离即可：
-   ```bash
-   xattr -cr "/Applications/AI Cockpit.app"
-   ```
-
-### Windows（x64）
-1. 下载 `AI-Cockpit-*-win64.zip` 解压，直接双击 `AI-Cockpit.exe` 即可。
+| 平台 | 下载文件 | 安装方式 |
+| :--- | :--- | :--- |
+| **macOS**（M1~M4 & Intel，macOS 13+） | `AI-Cockpit-macOS-v*.dmg` | 双击打开，拖进「应用程序」；如首次拦截运行 `xattr -cr "/Applications/AI Cockpit.app"` |
+| **Windows**（Win10 / Win11 64位） | `AI-Cockpit-Windows-v*.zip` | 解压后直接双击 `AI-Cockpit.exe` 即可 |
 
 ## 本地自行编译
 

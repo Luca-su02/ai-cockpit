@@ -9,7 +9,7 @@ CONTENTS="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS}/MacOS"
 RES_DIR="${CONTENTS}/Resources"
 DIST_DIR="${ROOT_DIR}/dist"
-DMG_PATH="${DIST_DIR}/AI-Cockpit-${VERSION}-universal.dmg"
+DMG_PATH="${DIST_DIR}/AI-Cockpit-macOS-v${VERSION}.dmg"
 
 echo "==> Building Pure-Swift Universal (arm64 + x86_64, macOS 13.0+) ${APP_NAME}.app ..."
 rm -rf "${APP_BUNDLE}"
