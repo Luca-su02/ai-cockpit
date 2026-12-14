@@ -194,8 +194,11 @@ func inferStatus(lastMs int64, explicit string) string {
 		}
 		return "idle"
 	}
-	if explicit == "working" && age < 55 {
-		return "working"
+	if explicit == "working" {
+		if age < 600 {
+			return "working"
+		}
+		return "idle"
 	}
 	if age < 45 {
 		return "working"
@@ -758,6 +761,7 @@ func (c *Collector) collectAntigravity() engineResult {
 		explicit := ""
 		pendingWait := false
 		agyDone := false
+		turnOpen := false
 		sessTok := 0
 
 		for _, e := range entries {
@@ -792,6 +796,7 @@ func (c *Collector) collectAntigravity() engineResult {
 			case tp == "USER_INPUT":
 				pendingWait = false
 				agyDone = false
+				turnOpen = true
 				if ct := cleanText(strVal(e["content"]), 36); ct != "" {
 					title = ct
 				}
@@ -809,13 +814,18 @@ func (c *Collector) collectAntigravity() engineResult {
 				if hasAsk {
 					pendingWait = true
 					agyDone = false
+					turnOpen = true
 					lastAction = "⚠️ 等待你的选择/确认"
 				} else if len(tcs) > 0 {
 					pendingWait = false
 					agyDone = false
+					turnOpen = true
 				} else if stUpper == "DONE" {
 					pendingWait = false
 					agyDone = true
+					turnOpen = false
+				} else {
+					turnOpen = true
 				}
 				raw := strVal(e["response"])
 				if raw == "" {
@@ -835,10 +845,12 @@ func (c *Collector) collectAntigravity() engineResult {
 					pendingWait = false
 				} else if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
 					pendingWait = true
+					turnOpen = true
 					lastAction = "⚠️ 等待你的确认"
 				}
 			case tp == "RUN_COMMAND" || tp == "COMMAND_STATUS":
 				agyDone = false
+				turnOpen = true
 				if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
 					pendingWait = true
 					lastAction = "⚠️ 等待你批准终端命令"
@@ -856,6 +868,7 @@ func (c *Collector) collectAntigravity() engineResult {
 			case strings.Contains(strings.ToUpper(tp), "ASK"):
 				pendingWait = (stUpper != "DONE")
 				if pendingWait {
+					turnOpen = true
 					lastAction = "⚠️ 等待你的选择/确认"
 				}
 			}
@@ -864,7 +877,7 @@ func (c *Collector) collectAntigravity() engineResult {
 			explicit = "waiting"
 		} else if agyDone {
 			explicit = "done"
-		} else if strings.ToUpper(strVal(entries[len(entries)-1]["status"])) == "RUNNING" {
+		} else if turnOpen || strings.ToUpper(strVal(entries[len(entries)-1]["status"])) == "RUNNING" {
 			explicit = "working"
 		}
 		res.sessions = append(res.sessions, map[string]any{
@@ -913,17 +926,20 @@ func (c *Collector) collectCodex() engineResult {
 	nowMs := time.Now().UnixMilli()
 	var rlTs int64
 	seenThread := map[string]bool{}
+	activeChildParents := map[string]int64{}
 
-	for _, f := range c.findRecentFiles(dir, ".jsonl", 4, 24, nil) {
+	for _, f := range c.findRecentFiles(dir, ".jsonl", 4, 32, nil) {
 		entries := parseJSONLines(readTail(f.path, 340*1024))
 		if len(entries) == 0 {
 			continue
 		}
 		isSubagent := false
+		parentThreadId := ""
 		if meta := readFirstJSONLine(f.path); strVal(meta["type"]) == "session_meta" {
 			if mp, ok := meta["payload"].(map[string]any); ok {
-				if strVal(mp["parent_thread_id"]) != "" {
+				if pt := strVal(mp["parent_thread_id"]); pt != "" {
 					isSubagent = true
+					parentThreadId = pt
 				}
 				if mid, sid := strVal(mp["id"]), strVal(mp["session_id"]); mid != "" && sid != "" && mid != sid {
 					isSubagent = true
@@ -933,6 +949,13 @@ func (c *Collector) collectCodex() engineResult {
 				}
 				if sm, ok := mp["source"].(map[string]any); ok && sm["subagent"] != nil {
 					isSubagent = true
+					if sub, ok := sm["subagent"].(map[string]any); ok {
+						if ts, ok := sub["thread_spawn"].(map[string]any); ok {
+							if pt := strVal(ts["parent_thread_id"]); pt != "" {
+								parentThreadId = pt
+							}
+						}
+					}
 				}
 			}
 		}
@@ -951,6 +974,7 @@ func (c *Collector) collectCodex() engineResult {
 		sessTok := 0
 		pendingWait := false
 		taskDone := false
+		turnOpen := false
 
 		for _, e := range entries {
 			ts := parseTsMs(e["timestamp"], f.mtimeMs)
@@ -1005,12 +1029,18 @@ func (c *Collector) collectCodex() engineResult {
 							res.rateLimit = rl
 						}
 					}
+				} else if pt == "task_started" {
+					pendingWait = false
+					taskDone = false
+					turnOpen = true
 				} else if pt == "task_complete" || pt == "turn_aborted" {
 					pendingWait = false
 					taskDone = true
+					turnOpen = false
 				} else if pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input" || pt == "elicitation_request" {
 					pendingWait = true
 					taskDone = false
+					turnOpen = true
 					lastAction = "⚠️ 等待你审批/确认操作"
 				}
 			case "response_item":
@@ -1022,6 +1052,7 @@ func (c *Collector) collectCodex() engineResult {
 					nm := strVal(p["name"])
 					lowerNm := strings.ToLower(nm)
 					taskDone = false
+					turnOpen = true
 					if strings.Contains(lowerNm, "user_input") || strings.Contains(lowerNm, "ask_user") {
 						pendingWait = true
 						lastAction = "⚠️ 等待你选择/确认"
@@ -1042,6 +1073,7 @@ func (c *Collector) collectCodex() engineResult {
 					if role == "user" {
 						pendingWait = false
 						taskDone = false
+						turnOpen = true
 					} else if role == "assistant" {
 						if arr, ok := p["content"].([]any); ok {
 							var sb strings.Builder
@@ -1063,7 +1095,30 @@ func (c *Collector) collectCodex() engineResult {
 			}
 		}
 
-		if isSubagent || seenThread[threadId] {
+		if lastMs == 0 {
+			lastMs = f.mtimeMs
+		}
+		codexExplicit := ""
+		if pendingWait {
+			codexExplicit = "waiting"
+		} else if taskDone {
+			codexExplicit = "done"
+		} else if turnOpen {
+			codexExplicit = "working"
+		}
+
+		if isSubagent {
+			if parentThreadId != "" {
+				subSt := inferStatus(lastMs, codexExplicit)
+				if subSt == "working" || subSt == "waiting" {
+					if lastMs > activeChildParents[parentThreadId] {
+						activeChildParents[parentThreadId] = lastMs
+					}
+				}
+			}
+			continue
+		}
+		if seenThread[threadId] {
 			continue
 		}
 		title := titleMap[threadId]
@@ -1072,21 +1127,27 @@ func (c *Collector) collectCodex() engineResult {
 		}
 		seenThread[threadId] = true
 
-		codexExplicit := ""
-		if pendingWait {
-			codexExplicit = "waiting"
-		} else if taskDone {
-			codexExplicit = "done"
-		}
-
-		if lastMs == 0 {
-			lastMs = f.mtimeMs
-		}
 		res.sessions = append(res.sessions, map[string]any{
 			"id": "codex-" + threadId, "engine": "codex", "engineLabel": "Codex",
 			"title": cleanText(title, 36), "model": model, "status": inferStatus(lastMs, codexExplicit),
 			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
 		})
+	}
+	if len(activeChildParents) > 0 {
+		for _, s := range res.sessions {
+			sid := strVal(s["id"])
+			if strings.HasPrefix(sid, "codex-") {
+				tid := strings.TrimPrefix(sid, "codex-")
+				if childMs, ok := activeChildParents[tid]; ok {
+					if strVal(s["status"]) != "waiting" {
+						s["status"] = "working"
+					}
+					if curMs, ok := s["lastActivityAt"].(int64); ok && childMs > curMs {
+						s["lastActivityAt"] = childMs
+					}
+				}
+			}
+		}
 	}
 	c.quotaMu.RLock()
 	liveRL := c.liveCodexQuota
@@ -1123,6 +1184,7 @@ func (c *Collector) collectClaude() engineResult {
 		sessTok := 0
 		pendingWait := false
 		pendingTool := false
+		pendingSubagent := false
 		claudeDone := false
 
 		for _, e := range entries {
@@ -1134,6 +1196,7 @@ func (c *Collector) collectClaude() engineResult {
 			if tp == "user" {
 				pendingWait = false
 				pendingTool = false
+				pendingSubagent = false
 				claudeDone = false
 				if msg, ok := e["message"].(map[string]any); ok {
 					var raw string
@@ -1155,6 +1218,7 @@ func (c *Collector) collectClaude() engineResult {
 			} else if tp == "last-prompt" {
 				pendingWait = false
 				pendingTool = false
+				pendingSubagent = false
 				claudeDone = true
 				if ct := cleanText(strVal(e["lastPrompt"]), 36); ct != "" {
 					title = ct
@@ -1183,7 +1247,7 @@ func (c *Collector) collectClaude() engineResult {
 						}
 					}
 					blocks, _ := m["content"].([]any)
-					hasTool, hasAsk := false, false
+					hasTool, hasAsk, hasSub := false, false, false
 					for _, bi := range blocks {
 						b, _ := bi.(map[string]any)
 						bt := strVal(b["type"])
@@ -1192,6 +1256,9 @@ func (c *Collector) collectClaude() engineResult {
 							nm := strings.ToLower(strVal(b["name"]))
 							if strings.Contains(nm, "ask") || strings.Contains(nm, "question") {
 								hasAsk = true
+							}
+							if nm == "task" || nm == "agent" || strings.Contains(nm, "subagent") {
+								hasSub = true
 							}
 							lastAction = formatTool(strVal(b["name"]), b["input"])
 							res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "kind": "tool", "text": lastAction})
@@ -1203,12 +1270,14 @@ func (c *Collector) collectClaude() engineResult {
 						}
 					}
 					if hasAsk {
-						pendingWait, pendingTool, claudeDone = true, true, false
+						pendingWait, pendingTool, pendingSubagent, claudeDone = true, true, false, false
 						lastAction = "⚠️ 等待你的回答"
+					} else if hasSub {
+						pendingWait, pendingTool, pendingSubagent, claudeDone = false, true, true, false
 					} else if hasTool {
-						pendingWait, pendingTool, claudeDone = false, true, false
+						pendingWait, pendingTool, pendingSubagent, claudeDone = false, true, false, false
 					} else if strVal(m["stop_reason"]) == "end_turn" || len(blocks) > 0 {
-						pendingWait, pendingTool, claudeDone = false, false, true
+						pendingWait, pendingTool, pendingSubagent, claudeDone = false, false, false, true
 					}
 				}
 			}
@@ -1217,11 +1286,15 @@ func (c *Collector) collectClaude() engineResult {
 		claudeExplicit := ""
 		if pendingWait {
 			claudeExplicit = "waiting"
+		} else if pendingSubagent {
+			claudeExplicit = "working"
 		} else if pendingTool && (nowMs-lastMs) > 10_000 && (nowMs-lastMs) < 300_000 {
 			claudeExplicit = "waiting"
 			lastAction = "⚠️ 等待你批准工具执行"
 		} else if claudeDone {
 			claudeExplicit = "done"
+		} else {
+			claudeExplicit = "working"
 		}
 		if hookEvents != nil {
 			if h, ok := hookEvents[id]; ok {
@@ -1330,7 +1403,11 @@ func (c *Collector) collectGrok() engineResult {
 		}
 
 		grokExplicit := ""
-		if last := entries[len(entries)-1]; strVal(last["role"]) == "assistant" {
+		last := entries[len(entries)-1]
+		lastRole := strVal(last["role"])
+		if lastRole == "user" {
+			grokExplicit = "working"
+		} else if lastRole == "assistant" {
 			msg, _ := last["message"].(map[string]any)
 			blocks, _ := msg["content"].([]any)
 			hasTool, hasText, hasAsk := false, false, false
@@ -1351,7 +1428,9 @@ func (c *Collector) collectGrok() engineResult {
 			if hasAsk {
 				grokExplicit = "waiting"
 				lastAction = "⚠️ 等待你的确认或回答"
-			} else if !hasTool && hasText {
+			} else if hasTool {
+				grokExplicit = "working"
+			} else if hasText {
 				grokExplicit = "done"
 			}
 		}

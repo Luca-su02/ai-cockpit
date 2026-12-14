@@ -13,6 +13,7 @@ final class TelemetryCollector {
         let lastMs: Double
         let explicit: String?
         let rateLimit: [String: Any]?
+        let parentThreadId: String?
     }
 
     private var prevStatus: [String: String] = [:]
@@ -190,7 +191,10 @@ final class TelemetryCollector {
             if age < 180 { return "done" }
             return "idle"
         }
-        if explicit == "working" && age < 55 { return "working" }
+        if explicit == "working" {
+            if age < 600 { return "working" }
+            return "idle"
+        }
         if age < 45 { return "working" }
         if age < 180 { return "done" }
         return "idle"
@@ -360,6 +364,7 @@ final class TelemetryCollector {
             var explicit: String? = nil
             var pendingWait = false
             var agyDone = false
+            var turnOpen = false
             var sessTok = 0
             var fIn = 0, fCache = 0, fOut = 0, fTot = 0, fWeek = 0
             var fFeed: [[String: Any]] = []
@@ -386,6 +391,7 @@ final class TelemetryCollector {
                 if type == "USER_INPUT" {
                     pendingWait = false
                     agyDone = false
+                    turnOpen = true
                     let c = cleanText(e["content"] as? String, maxLen: 36)
                     if !c.isEmpty { title = c }
                 } else if type == "PLANNER_RESPONSE" {
@@ -397,13 +403,18 @@ final class TelemetryCollector {
                     if hasAsk {
                         pendingWait = true
                         agyDone = false
+                        turnOpen = true
                         lastAction = "⚠️ 等待你的选择/确认"
                     } else if !tcs.isEmpty {
                         pendingWait = false
                         agyDone = false
+                        turnOpen = true
                     } else if stUpper == "DONE" {
                         pendingWait = false
                         agyDone = true
+                        turnOpen = false
+                    } else {
+                        turnOpen = true
                     }
                     let resp = cleanText((e["response"] as? String) ?? (e["content"] as? String) ?? (e["thinking"] as? String), maxLen: 96)
                     if !resp.isEmpty {
@@ -414,10 +425,12 @@ final class TelemetryCollector {
                     if stUpper == "DONE" { pendingWait = false }
                     else if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
                         pendingWait = true
+                        turnOpen = true
                         lastAction = "⚠️ 等待你的确认"
                     }
                 } else if type == "RUN_COMMAND" || type == "COMMAND_STATUS" {
                     agyDone = false
+                    turnOpen = true
                     if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
                         pendingWait = true
                         lastAction = "⚠️ 等待你批准终端命令"
@@ -431,14 +444,14 @@ final class TelemetryCollector {
                     }
                 } else if type.uppercased().contains("ASK") {
                     pendingWait = (stUpper != "DONE")
-                    if pendingWait { lastAction = "⚠️ 等待你的选择/确认" }
+                    if pendingWait { turnOpen = true; lastAction = "⚠️ 等待你的选择/确认" }
                 }
             }
             if pendingWait {
                 explicit = "waiting"
             } else if agyDone {
                 explicit = "done"
-            } else if let last = entries.last, (last["status"] as? String ?? "").uppercased() == "RUNNING" {
+            } else if turnOpen || ((entries.last?["status"] as? String ?? "").uppercased() == "RUNNING") {
                 explicit = "working"
             }
 
@@ -456,7 +469,7 @@ final class TelemetryCollector {
             ]
             let fTokens = ["input": fIn, "cache": fCache, "output": fOut, "total": fTot, "cycleTotal": fWeek]
             if let sig = fileSig(path) {
-                summaryCache[path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: explicit, rateLimit: nil)
+                summaryCache[path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: explicit, rateLimit: nil, parentThreadId: nil)
             }
             tokIn += fIn; tokCache += fCache; tokOut += fOut; tokTotal += fTot; weekTotal += fWeek
             feed.append(contentsOf: trimmedFeed)
@@ -550,6 +563,7 @@ final class TelemetryCollector {
         let dir = (home as NSString).appendingPathComponent(".codex/sessions")
         var sessions: [[String: Any]] = []
         var seenThreadIds = Set<String>()
+        var activeChildParents: [String: Double] = [:]
         var feed: [[String: Any]] = []
         var tokIn = 0, tokCache = 0, tokOut = 0, tokTotal = 0
         var recent: [Int] = []
@@ -558,8 +572,14 @@ final class TelemetryCollector {
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         let titleMap = loadCodexIndex()
 
-        for f in findRecentFiles(in: dir, ext: ".jsonl", maxDepth: 4, limit: 24) {
+        for f in findRecentFiles(in: dir, ext: ".jsonl", maxDepth: 4, limit: 32) {
             if let sig = fileSig(f.path), let hit = summaryCache[f.path], hit.size == sig.0, hit.mtime == sig.1 {
+                if let pId = hit.parentThreadId, !pId.isEmpty {
+                    let subSt = inferStatus(hit.lastMs, explicit: hit.explicit)
+                    if subSt == "working" || subSt == "waiting" {
+                        activeChildParents[pId] = max(activeChildParents[pId] ?? 0, hit.lastMs)
+                    }
+                }
                 if var s = hit.session, let sid = s["id"] as? String, !seenThreadIds.contains(sid) {
                     seenThreadIds.insert(sid)
                     s["status"] = inferStatus(hit.lastMs, explicit: hit.explicit)
@@ -575,13 +595,22 @@ final class TelemetryCollector {
             if entries.isEmpty { continue }
 
             var isSubagent = false
+            var parentThreadId: String? = nil
             if let meta = readFirstLine(f.path),
                (meta["type"] as? String) == "session_meta",
                let mp = meta["payload"] as? [String: Any] {
-                if let pt = mp["parent_thread_id"] as? String, !pt.isEmpty { isSubagent = true }
+                if let pt = mp["parent_thread_id"] as? String, !pt.isEmpty {
+                    isSubagent = true
+                    parentThreadId = pt
+                }
                 if let mid = mp["id"] as? String, let sid = mp["session_id"] as? String, !mid.isEmpty, !sid.isEmpty, mid != sid { isSubagent = true }
                 if let src = mp["source"] as? String, src.lowercased().contains("subagent") { isSubagent = true }
-                if let srcDict = mp["source"] as? [String: Any], srcDict["subagent"] != nil { isSubagent = true }
+                if let srcDict = mp["source"] as? [String: Any], let sub = srcDict["subagent"] as? [String: Any] {
+                    isSubagent = true
+                    if let ts = sub["thread_spawn"] as? [String: Any], let pt = ts["parent_thread_id"] as? String, !pt.isEmpty {
+                        parentThreadId = pt
+                    }
+                }
             }
 
             let base = ((f.path as NSString).lastPathComponent as NSString).deletingPathExtension
@@ -601,6 +630,7 @@ final class TelemetryCollector {
             var fRateLimit: [String: Any]? = nil
             var pendingWait = false
             var taskDone = false
+            var turnOpen = false
 
             for e in entries {
                 let ts = parseTsMs(e["timestamp"], fallback: f.mtimeMs)
@@ -639,12 +669,18 @@ final class TelemetryCollector {
                             fRateLimit = rlObj
                             if ts >= rlTs { rlTs = ts; rateLimit = rlObj }
                         }
+                    } else if pt == "task_started" {
+                        pendingWait = false
+                        taskDone = false
+                        turnOpen = true
                     } else if pt == "task_complete" || pt == "turn_aborted" {
                         pendingWait = false
                         taskDone = true
+                        turnOpen = false
                     } else if pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input" || pt == "elicitation_request" {
                         pendingWait = true
                         taskDone = false
+                        turnOpen = true
                         lastAction = "⚠️ 等待你审批/确认操作"
                     }
                 } else if type == "response_item", !isSubagent {
@@ -653,6 +689,7 @@ final class TelemetryCollector {
                         let name = p["name"] as? String ?? "tool"
                         let lowerName = name.lowercased()
                         taskDone = false
+                        turnOpen = true
                         if lowerName.contains("user_input") || lowerName.contains("ask_user") {
                             pendingWait = true
                             lastAction = "⚠️ 等待你选择/确认"
@@ -669,6 +706,7 @@ final class TelemetryCollector {
                         if role == "user" {
                             pendingWait = false
                             taskDone = false
+                            turnOpen = true
                         } else if role == "assistant", let arr = p["content"] as? [[String: Any]] {
                             let joined = arr.compactMap { $0["text"] as? String }.joined(separator: " ")
                             let cleaned = cleanText(joined, maxLen: 96)
@@ -687,6 +725,15 @@ final class TelemetryCollector {
                 codexExplicit = "waiting"
             } else if taskDone {
                 codexExplicit = "done"
+            } else if turnOpen {
+                codexExplicit = "working"
+            }
+
+            if isSubagent, let pId = parentThreadId, !pId.isEmpty {
+                let subSt = inferStatus(lastMs, explicit: codexExplicit)
+                if subSt == "working" || subSt == "waiting" {
+                    activeChildParents[pId] = max(activeChildParents[pId] ?? 0, lastMs)
+                }
             }
 
             let trimmedFeed = Array(fFeed.suffix(8))
@@ -706,13 +753,30 @@ final class TelemetryCollector {
                 ]
             }
             if let sig = fileSig(f.path) {
-                summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: codexExplicit, rateLimit: fRateLimit)
+                summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: codexExplicit, rateLimit: fRateLimit, parentThreadId: parentThreadId)
             }
             tokIn += fIn; tokCache += fCache; tokOut += fOut; tokTotal += fTot
             feed.append(contentsOf: trimmedFeed)
             if let s = sessObj, let sid = s["id"] as? String, !seenThreadIds.contains(sid) {
                 seenThreadIds.insert(sid)
                 sessions.append(s)
+            }
+        }
+        // Keep parent Codex session working whenever any of its child subagents is still active!
+        if !activeChildParents.isEmpty {
+            for i in 0..<sessions.count {
+                if let sid = sessions[i]["id"] as? String, sid.hasPrefix("codex-") {
+                    let tid = String(sid.dropFirst("codex-".count))
+                    if let childMs = activeChildParents[tid] {
+                        let curSt = sessions[i]["status"] as? String ?? ""
+                        if curSt != "waiting" {
+                            sessions[i]["status"] = "working"
+                        }
+                        if let curMs = sessions[i]["lastActivityAt"] as? Double, childMs > curMs {
+                            sessions[i]["lastActivityAt"] = childMs
+                        }
+                    }
+                }
             }
         }
         // Prefer live cloud quota from wham/usage over stale local log snapshot
@@ -822,6 +886,7 @@ final class TelemetryCollector {
             var fFeed: [[String: Any]] = []
             var pendingWait = false
             var pendingTool = false
+            var pendingSubagent = false
             var claudeDone = false
 
             for e in entries {
@@ -832,6 +897,7 @@ final class TelemetryCollector {
                 if type == "user", let msg = e["message"] as? [String: Any] {
                     pendingWait = false
                     pendingTool = false
+                    pendingSubagent = false
                     claudeDone = false
                     var raw = ""
                     if let s = msg["content"] as? String { raw = s }
@@ -843,6 +909,7 @@ final class TelemetryCollector {
                 } else if type == "last-prompt", let lp = e["lastPrompt"] as? String {
                     pendingWait = false
                     pendingTool = false
+                    pendingSubagent = false
                     claudeDone = true
                     let c = cleanText(lp, maxLen: 36)
                     if !c.isEmpty { title = c }
@@ -859,13 +926,14 @@ final class TelemetryCollector {
                     }
                     let sr = m["stop_reason"] as? String ?? ""
                     let blocks = m["content"] as? [[String: Any]] ?? []
-                    var hasTool = false, hasAsk = false
+                    var hasTool = false, hasAsk = false, hasSub = false
                     for b in blocks {
                         let bt = b["type"] as? String ?? ""
                         if bt == "tool_use" {
                             hasTool = true
                             let nm = (b["name"] as? String ?? "").lowercased()
                             if nm.contains("ask") || nm.contains("question") { hasAsk = true }
+                            if nm == "task" || nm == "agent" || nm.contains("subagent") { hasSub = true }
                             lastAction = formatTool(b["name"] as? String ?? "tool", b["input"])
                             fFeed.append(["ts": ts, "engine": "claude", "kind": "tool", "text": lastAction])
                         } else if bt == "text", let txt = b["text"] as? String {
@@ -877,12 +945,14 @@ final class TelemetryCollector {
                         }
                     }
                     if hasAsk {
-                        pendingWait = true; pendingTool = true; claudeDone = false
+                        pendingWait = true; pendingTool = true; pendingSubagent = false; claudeDone = false
                         lastAction = "⚠️ 等待你的回答"
+                    } else if hasSub {
+                        pendingWait = false; pendingTool = true; pendingSubagent = true; claudeDone = false
                     } else if hasTool {
-                        pendingWait = false; pendingTool = true; claudeDone = false
+                        pendingWait = false; pendingTool = true; pendingSubagent = false; claudeDone = false
                     } else if sr == "end_turn" || !blocks.isEmpty {
-                        pendingWait = false; pendingTool = false; claudeDone = true
+                        pendingWait = false; pendingTool = false; pendingSubagent = false; claudeDone = true
                     }
                 }
             }
@@ -890,11 +960,15 @@ final class TelemetryCollector {
             var claudeExplicit: String? = nil
             if pendingWait {
                 claudeExplicit = "waiting"
+            } else if pendingSubagent {
+                claudeExplicit = "working"
             } else if pendingTool && (nowMs - lastMs) > 10_000 && (nowMs - lastMs) < 300_000 {
                 claudeExplicit = "waiting"
                 lastAction = "⚠️ 等待你批准工具执行"
             } else if claudeDone {
                 claudeExplicit = "done"
+            } else {
+                claudeExplicit = "working"
             }
             if let h = hookRec, let hTs = (h["ts"] as? NSNumber)?.doubleValue, hTs >= lastMs - 2000, (nowMs - hTs) < 600_000 {
                 let ev = (h["event"] as? String ?? "").lowercased()
@@ -918,7 +992,7 @@ final class TelemetryCollector {
             ]
             let fTokens = ["input": fIn, "cache": fCache, "output": fOut, "total": fTot, "cycleTotal": fWeek]
             if let sig = fileSig(f.path) {
-                summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: claudeExplicit, rateLimit: nil)
+                summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: claudeExplicit, rateLimit: nil, parentThreadId: nil)
             }
             tokIn += fIn; tokCache += fCache; tokOut += fOut; tokTotal += fTot; weekTotal += fWeek
             feed.append(contentsOf: trimmedFeed)
@@ -994,20 +1068,27 @@ final class TelemetryCollector {
             }
 
             var grokExplicit: String? = nil
-            if let last = entries.last, (last["role"] as? String) == "assistant" {
-                let msg = last["message"] as? [String: Any] ?? [:]
-                let blocks = msg["content"] as? [[String: Any]] ?? []
-                let toolBlocks = blocks.filter { ($0["type"] as? String) == "tool_use" }
-                let hasAsk = toolBlocks.contains {
-                    let n = ($0["name"] as? String ?? "").lowercased()
-                    return n.contains("ask") || n.contains("question") || n.contains("user_input")
-                }
-                let hasText = blocks.contains { ($0["type"] as? String) == "text" && !((($0["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
-                if hasAsk {
-                    grokExplicit = "waiting"
-                    lastAction = "⚠️ 等待你的确认或回答"
-                } else if toolBlocks.isEmpty && hasText {
-                    grokExplicit = "done"
+            if let last = entries.last {
+                let lastRole = last["role"] as? String ?? ""
+                if lastRole == "user" {
+                    grokExplicit = "working"
+                } else if lastRole == "assistant" {
+                    let msg = last["message"] as? [String: Any] ?? [:]
+                    let blocks = msg["content"] as? [[String: Any]] ?? []
+                    let toolBlocks = blocks.filter { ($0["type"] as? String) == "tool_use" }
+                    let hasAsk = toolBlocks.contains {
+                        let n = ($0["name"] as? String ?? "").lowercased()
+                        return n.contains("ask") || n.contains("question") || n.contains("user_input")
+                    }
+                    let hasText = blocks.contains { ($0["type"] as? String) == "text" && !((($0["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+                    if hasAsk {
+                        grokExplicit = "waiting"
+                        lastAction = "⚠️ 等待你的确认或回答"
+                    } else if !toolBlocks.isEmpty {
+                        grokExplicit = "working"
+                    } else if hasText {
+                        grokExplicit = "done"
+                    }
                 }
             }
 
@@ -1019,7 +1100,7 @@ final class TelemetryCollector {
             ]
             let fTokens = ["input": fIn, "cache": 0, "output": fOut, "total": fTot, "cycleTotal": fMonth]
             if let sig = fileSig(f.path) {
-                summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: grokExplicit, rateLimit: nil)
+                summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: grokExplicit, rateLimit: nil, parentThreadId: nil)
             }
             tokIn += fIn; tokOut += fOut; tokTotal += fTot; monthTotal += fMonth
             feed.append(contentsOf: trimmedFeed)
