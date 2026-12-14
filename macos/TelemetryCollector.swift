@@ -26,6 +26,13 @@ final class TelemetryCollector {
     private var liveCodexQuota: [String: Any]? = nil
     private var lastCodexQuotaFetch: Double = 0
     private var isFetchingCodexQuota = false
+    private var liveClaudeQuota: [String: Any]? = nil
+    private var lastClaudeQuotaFetch: Double = 0
+    private var isFetchingClaudeQuota = false
+    private var liveAgyQuota: [String: Any]? = nil
+    private var lastAgyQuotaFetch: Double = 0
+    private var isFetchingAgyQuota = false
+    private var prevCpuTicks: (UInt64, UInt64, UInt64, UInt64)? = nil
 
     private static let cleanRegexes: [NSRegularExpression] = [
         "<ADDITIONAL_METADATA>[\\s\\S]*?</ADDITIONAL_METADATA>",
@@ -228,8 +235,91 @@ final class TelemetryCollector {
         return 0
     }
 
+    // Antigravity official CLI quota poller (optional: runs `agy usage --json` every 180s if `agy` is installed)
+    private func maybeRefreshAgyQuota() {
+        let now = Date().timeIntervalSince1970
+        if isFetchingAgyQuota || (now - lastAgyQuotaFetch) < 180.0 { return }
+        let candidates = [
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            (home as NSString).appendingPathComponent(".local/bin/agy")
+        ]
+        guard let agyBin = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+            lastAgyQuotaFetch = now
+            return
+        }
+        isFetchingAgyQuota = true
+        lastAgyQuotaFetch = now
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer { self?.isFetchingAgyQuota = false }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: agyBin)
+            proc.arguments = ["usage", "--json"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = Pipe()
+            do {
+                try proc.run()
+            } catch {
+                return
+            }
+            let deadline = DispatchTime.now() + .seconds(6)
+            let sem = DispatchSemaphore(value: 0)
+            proc.terminationHandler = { _ in sem.signal() }
+            if sem.wait(timeout: deadline) == .timedOut {
+                proc.terminate()
+                return
+            }
+            guard proc.terminationStatus == 0 else { return }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            guard let self = self,
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+            if let parsed = self.parseFlexibleQuota(obj) {
+                self.liveAgyQuota = parsed
+            }
+        }
+    }
+
+    private func parseFlexibleQuota(_ obj: [String: Any]) -> [String: Any]? {
+        let root = (obj["rate_limit"] as? [String: Any]) ?? (obj["usage"] as? [String: Any]) ?? obj
+        let wk = (root["seven_day"] as? [String: Any]) ?? (root["secondary_window"] as? [String: Any]) ?? (root["weekly"] as? [String: Any])
+        let sh = (root["five_hour"] as? [String: Any]) ?? (root["primary_window"] as? [String: Any]) ?? (root["short"] as? [String: Any])
+        let main = wk ?? sh ?? root
+
+        func pctOf(_ d: [String: Any]) -> Double? {
+            if let v = (d["used_percent"] as? NSNumber)?.doubleValue { return v }
+            if let v = (d["usedPercent"] as? NSNumber)?.doubleValue { return v }
+            if let v = (d["utilization"] as? NSNumber)?.doubleValue { return v }
+            if let rem = (d["remaining_percent"] as? NSNumber)?.doubleValue { return max(0, min(100, 100.0 - rem)) }
+            if let rem = (d["remainingPercent"] as? NSNumber)?.doubleValue { return max(0, min(100, 100.0 - rem)) }
+            return nil
+        }
+
+        guard let mainPct = pctOf(main) else { return nil }
+        var out: [String: Any] = [
+            "usedPercent": mainPct,
+            "limitReached": mainPct >= 100.0 || ((root["limit_reached"] as? Bool) ?? false),
+            "source": "live"
+        ]
+        if let ra = main["resets_at"] ?? main["reset_at"] ?? main["resetsAt"] {
+            let ms = parseTsMs(ra, fallback: 0)
+            if ms > 0 { out["resetsAt"] = ms }
+        }
+        if wk != nil, let s = sh, let sp = pctOf(s) {
+            out["shortUsedPercent"] = sp
+            out["shortWindowHours"] = max(1, intVal(s["limit_window_seconds"]) > 0 ? intVal(s["limit_window_seconds"]) / 3600 : 5)
+            if let sra = s["resets_at"] ?? s["reset_at"] ?? s["resetsAt"] {
+                let ms = parseTsMs(sra, fallback: 0)
+                if ms > 0 { out["shortResetsAt"] = ms }
+            }
+        }
+        return out
+    }
+
     // 1. Antigravity
     private func collectAntigravity() -> ([[String: Any]], [[String: Any]], [String: Int], [Int]) {
+        maybeRefreshAgyQuota()
         let brainDir = (home as NSString).appendingPathComponent(".gemini/antigravity/brain")
         var sessions: [[String: Any]] = []
         var feed: [[String: Any]] = []
@@ -416,7 +506,7 @@ final class TelemetryCollector {
         req.timeoutInterval = 8
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("AI-Cockpit/1.0.5", forHTTPHeaderField: "User-Agent")
+        req.setValue("AI-Cockpit/1.0.6", forHTTPHeaderField: "User-Agent")
         if let acct = tokens["account_id"] as? String, !acct.isEmpty {
             req.setValue(acct, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
@@ -447,6 +537,9 @@ final class TelemetryCollector {
             if sec != nil, let p = pri {
                 out["shortUsedPercent"] = (p["used_percent"] as? NSNumber)?.doubleValue ?? 0
                 out["shortWindowHours"] = max(1, self.intVal(p["limit_window_seconds"]) / 3600)
+                if let sra = (p["reset_at"] as? NSNumber)?.doubleValue {
+                    out["shortResetsAt"] = sra * 1000.0
+                }
             }
             self.liveCodexQuota = out
         }.resume()
@@ -632,8 +725,54 @@ final class TelemetryCollector {
         return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal], recent, finalRateLimit)
     }
 
+    // Live Claude Official OAuth Quota poller (~/.claude/.credentials.json every 180s, silent & non-blocking)
+    private func maybeRefreshClaudeQuota() {
+        let now = Date().timeIntervalSince1970
+        if isFetchingClaudeQuota || (now - lastClaudeQuotaFetch) < 180.0 { return }
+        let credPath = (home as NSString).appendingPathComponent(".claude/.credentials.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: credPath)),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let oauth = root["claudeAiOauth"] as? [String: Any],
+              let accessToken = oauth["accessToken"] as? String, !accessToken.isEmpty else {
+            lastClaudeQuotaFetch = now
+            return
+        }
+
+        isFetchingClaudeQuota = true
+        lastClaudeQuotaFetch = now
+
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
+        req.timeoutInterval = 8
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("AI-Cockpit/1.0.6", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { [weak self] respData, response, _ in
+            defer { self?.isFetchingClaudeQuota = false }
+            guard let self = self,
+                  let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let d = respData,
+                  let json = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return }
+            if let parsed = self.parseFlexibleQuota(json) {
+                self.liveClaudeQuota = parsed
+            }
+        }.resume()
+    }
+
+    private func readClaudeHookEvents() -> [String: [String: Any]] {
+        let p = (home as NSString).appendingPathComponent(".ai-cockpit/claude-hooks.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: p)),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: [String: Any]] else {
+            return [:]
+        }
+        return obj
+    }
+
     // 3. Claude Code
     private func collectClaude() -> ([[String: Any]], [[String: Any]], [String: Int], [Int]) {
+        maybeRefreshClaudeQuota()
+        let hookEvents = readClaudeHookEvents()
         let dir = (home as NSString).appendingPathComponent(".claude/projects")
         var sessions: [[String: Any]] = []
         var feed: [[String: Any]] = []
@@ -642,9 +781,27 @@ final class TelemetryCollector {
         let nowMs = Date().timeIntervalSince1970 * 1000.0
 
         for f in findRecentFiles(in: dir, ext: ".jsonl", maxDepth: 3, limit: 12) {
+            let sidFromFile = ((f.path as NSString).lastPathComponent as NSString).deletingPathExtension
+            let hookRec = hookEvents[sidFromFile]
             if let sig = fileSig(f.path), let hit = summaryCache[f.path], hit.size == sig.0, hit.mtime == sig.1 {
                 if var s = hit.session {
-                    s["status"] = inferStatus(hit.lastMs, explicit: hit.explicit)
+                    var effLast = hit.lastMs
+                    var effExplicit = hit.explicit
+                    if let h = hookRec, let hTs = (h["ts"] as? NSNumber)?.doubleValue, hTs >= effLast - 2000, (nowMs - hTs) < 600_000 {
+                        let ev = (h["event"] as? String ?? "").lowercased()
+                        effLast = max(effLast, hTs)
+                        if ev == "waiting" {
+                            effExplicit = "waiting"
+                            let tool = h["tool"] as? String ?? ""
+                            s["lastAction"] = tool.isEmpty ? "⚠️ 等待你批准工具执行" : "⚠️ 等待你批准工具: \(tool)"
+                        } else if ev == "done" {
+                            effExplicit = "done"
+                        } else if ev == "working" {
+                            effExplicit = "working"
+                        }
+                        s["lastActivityAt"] = effLast
+                    }
+                    s["status"] = inferStatus(effLast, explicit: effExplicit)
                     sessions.append(s)
                 }
                 feed.append(contentsOf: hit.feed)
@@ -738,6 +895,19 @@ final class TelemetryCollector {
                 lastAction = "⚠️ 等待你批准工具执行"
             } else if claudeDone {
                 claudeExplicit = "done"
+            }
+            if let h = hookRec, let hTs = (h["ts"] as? NSNumber)?.doubleValue, hTs >= lastMs - 2000, (nowMs - hTs) < 600_000 {
+                let ev = (h["event"] as? String ?? "").lowercased()
+                lastMs = max(lastMs, hTs)
+                if ev == "waiting" {
+                    claudeExplicit = "waiting"
+                    let tool = h["tool"] as? String ?? ""
+                    lastAction = tool.isEmpty ? "⚠️ 等待你批准工具执行" : "⚠️ 等待你批准工具: \(tool)"
+                } else if ev == "done" {
+                    claudeExplicit = "done"
+                } else if ev == "working" {
+                    claudeExplicit = "working"
+                }
             }
 
             let trimmedFeed = Array(fFeed.suffix(8))
@@ -934,10 +1104,42 @@ final class TelemetryCollector {
     }
 
     private func systemMetrics() -> (Int, Int) {
-        var loads = [Double](repeating: 0, count: 3)
-        getloadavg(&loads, 3)
-        let cores = max(1, ProcessInfo.processInfo.processorCount)
-        let cpuPct = min(100, Int((loads[0] / Double(cores)) * 100.0))
+        // Instantaneous CPU delta via Mach HOST_CPU_LOAD_INFO (matches Activity Monitor!)
+        var cpuPct = 0
+        var cpuInfo = host_cpu_load_info()
+        var cpuCount = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let cpuRes = withUnsafeMutablePointer(to: &cpuInfo) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(cpuCount)) {
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &cpuCount)
+            }
+        }
+        if cpuRes == KERN_SUCCESS {
+            let u = UInt64(cpuInfo.cpu_ticks.0)
+            let s = UInt64(cpuInfo.cpu_ticks.1)
+            let i = UInt64(cpuInfo.cpu_ticks.2)
+            let n = UInt64(cpuInfo.cpu_ticks.3)
+            if let prev = prevCpuTicks {
+                let du = u >= prev.0 ? u - prev.0 : 0
+                let ds = s >= prev.1 ? s - prev.1 : 0
+                let di = i >= prev.2 ? i - prev.2 : 0
+                let dn = n >= prev.3 ? n - prev.3 : 0
+                let total = du + ds + di + dn
+                if total > 0 {
+                    cpuPct = min(100, max(0, Int(round(Double(du + ds + dn) / Double(total) * 100.0))))
+                }
+            } else {
+                var loads = [Double](repeating: 0, count: 3)
+                getloadavg(&loads, 3)
+                let cores = max(1, ProcessInfo.processInfo.processorCount)
+                cpuPct = min(100, Int((loads[0] / Double(cores)) * 100.0))
+            }
+            prevCpuTicks = (u, s, i, n)
+        } else {
+            var loads = [Double](repeating: 0, count: 3)
+            getloadavg(&loads, 3)
+            let cores = max(1, ProcessInfo.processInfo.processorCount)
+            cpuPct = min(100, Int((loads[0] / Double(cores)) * 100.0))
+        }
 
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
@@ -1029,6 +1231,20 @@ final class TelemetryCollector {
             ]
         ]
         if let rl = codex.4 { summary["codexRateLimit"] = rl }
+        if var crl = liveClaudeQuota {
+            if let ra = crl["resetsAt"] as? Double, ra > 0, ra < nowMs {
+                crl["usedPercent"] = 0.0
+                crl["resetExpired"] = true
+            }
+            summary["claudeRateLimit"] = crl
+        }
+        if var arl = liveAgyQuota {
+            if let ra = arl["resetsAt"] as? Double, ra > 0, ra < nowMs {
+                arl["usedPercent"] = 0.0
+                arl["resetExpired"] = true
+            }
+            summary["agyRateLimit"] = arl
+        }
 
         let root: [String: Any] = [
             "ts": nowMs,

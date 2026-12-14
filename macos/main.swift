@@ -15,6 +15,143 @@ class CockpitAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandle
     private var launchAgentPath: String {
         (NSHomeDirectory() as NSString).appendingPathComponent("Library/LaunchAgents/com.aicockpit.hud.plist")
     }
+    private var claudeSettingsPath: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent(".claude/settings.json")
+    }
+    private var cockpitDirPath: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent(".ai-cockpit")
+    }
+    private var claudeHookScriptPath: String {
+        (cockpitDirPath as NSString).appendingPathComponent("claude-hook.py")
+    }
+    private var claudeHookStatePath: String {
+        (cockpitDirPath as NSString).appendingPathComponent("claude-hooks.json")
+    }
+    private let claudeHookTag = ".ai-cockpit/claude-hook.py"
+
+    func isClaudeHookEnabled() -> Bool {
+        guard let str = try? String(contentsOfFile: claudeSettingsPath, encoding: .utf8) else { return false }
+        return str.contains(claudeHookTag)
+    }
+
+    func setClaudeHook(_ enabled: Bool) -> Bool {
+        let fm = FileManager.default
+        var root: [String: Any] = [:]
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: claudeSettingsPath)),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            root = obj
+        }
+        var hooks = (root["hooks"] as? [String: Any]) ?? [:]
+        let events = ["PermissionRequest", "Stop", "PostToolUse", "UserPromptSubmit"]
+
+        // Always strip previous AI Cockpit entries first (idempotent)
+        for ev in events {
+            if var list = hooks[ev] as? [[String: Any]] {
+                list.removeAll { item in
+                    guard let arr = item["hooks"] as? [[String: Any]] else { return false }
+                    return arr.contains { ($0["command"] as? String ?? "").contains(claudeHookTag) }
+                }
+                if list.isEmpty { hooks.removeValue(forKey: ev) }
+                else { hooks[ev] = list }
+            }
+        }
+
+        if enabled {
+            try? fm.createDirectory(atPath: cockpitDirPath, withIntermediateDirectories: true)
+            let pyScript = """
+            #!/usr/bin/env python3
+            import json, os, sys, time
+            try:
+                raw = sys.stdin.read()
+                data = json.loads(raw) if raw.strip() else {}
+            except Exception:
+                data = {}
+            sid = data.get("session_id") or ""
+            ev_name = data.get("hook_event_name") or (sys.argv[1] if len(sys.argv) > 1 else "")
+            if not sid:
+                sys.exit(0)
+            ev_map = {
+                "PermissionRequest": "waiting",
+                "Stop": "done",
+                "PostToolUse": "working",
+                "UserPromptSubmit": "working"
+            }
+            ev = ev_map.get(ev_name, "working")
+            path = os.path.expanduser("~/.ai-cockpit/claude-hooks.json")
+            state = {}
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    state = json.load(f)
+            except Exception:
+                state = {}
+            now_ms = int(time.time() * 1000)
+            state[sid] = {"event": ev, "tool": data.get("tool_name") or "", "ts": now_ms}
+            if len(state) > 32:
+                items = sorted(state.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)[:24]
+                state = dict(items)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            os.replace(tmp, path)
+            """
+            try? pyScript.write(toFile: claudeHookScriptPath, atomically: true, encoding: .utf8)
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: claudeHookScriptPath)
+
+            for ev in events {
+                var list = (hooks[ev] as? [[String: Any]]) ?? []
+                let entry: [String: Any] = [
+                    "matcher": "",
+                    "hooks": [[
+                        "type": "command",
+                        "command": "/usr/bin/python3 \"\(claudeHookScriptPath)\" \(ev)"
+                    ]]
+                ]
+                list.append(entry)
+                hooks[ev] = list
+            }
+            root["hooks"] = hooks
+        } else {
+            if hooks.isEmpty { root.removeValue(forKey: "hooks") }
+            else { root["hooks"] = hooks }
+            try? fm.removeItem(atPath: claudeHookScriptPath)
+            try? fm.removeItem(atPath: claudeHookStatePath)
+        }
+
+        let claudeDir = (claudeSettingsPath as NSString).deletingLastPathComponent
+        try? fm.createDirectory(atPath: claudeDir, withIntermediateDirectories: true)
+        if let outData = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
+            try? outData.write(to: URL(fileURLWithPath: claudeSettingsPath), options: .atomic)
+        }
+        return isClaudeHookEnabled()
+    }
+
+    func focusEngine(_ engine: String) {
+        let candidates: [String]
+        switch engine {
+        case "antigravity":
+            candidates = ["Antigravity", "Cursor", "Windsurf", "Code", "Visual Studio Code"]
+        case "codex":
+            candidates = ["Codex", "Terminal", "iTerm2", "Warp", "Ghostty", "WezTerm", "Cursor"]
+        case "claude":
+            candidates = ["Claude", "Terminal", "iTerm2", "Warp", "Ghostty", "WezTerm", "Cursor"]
+        case "grok":
+            candidates = ["Grok", "Grok Build", "Terminal", "iTerm2", "Warp", "Cursor"]
+        case "deepseek":
+            candidates = ["DeepSeek", "Terminal", "iTerm2", "Warp", "Ghostty", "Cursor"]
+        default:
+            candidates = ["Antigravity", "Terminal", "iTerm2", "Cursor"]
+        }
+        let running = NSWorkspace.shared.runningApplications
+        for name in candidates {
+            if let app = running.first(where: {
+                let loc = ($0.localizedName ?? "").lowercased()
+                return loc == name.lowercased() || loc.contains(name.lowercased())
+            }) {
+                app.activate(options: [.activateIgnoringOtherApps])
+                return
+            }
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -170,8 +307,9 @@ class CockpitAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandle
     func pushSettings() {
         let auto = isAutoStartEnabled() ? "true" : "false"
         let cover = coverMenuBar ? "true" : "false"
+        let hook = isClaudeHookEnabled() ? "true" : "false"
         DispatchQueue.main.async {
-            self.webView.evaluateJavaScript("window.onNativeSettings && window.onNativeSettings({autoStart:\(auto),coverMenuBar:\(cover)});", completionHandler: nil)
+            self.webView.evaluateJavaScript("window.onNativeSettings && window.onNativeSettings({autoStart:\(auto),coverMenuBar:\(cover),claudeHook:\(hook)});", completionHandler: nil)
         }
     }
 
@@ -189,6 +327,15 @@ class CockpitAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandle
                 if let val = body["value"] as? Bool {
                     _ = self.setAutoStart(val)
                     self.pushSettings()
+                }
+            case "setClaudeHook":
+                if let val = body["value"] as? Bool {
+                    _ = self.setClaudeHook(val)
+                    self.pushSettings()
+                }
+            case "focusEngine":
+                if let eng = body["value"] as? String {
+                    self.focusEngine(eng)
                 }
             case "getSettings":
                 self.pushSettings()

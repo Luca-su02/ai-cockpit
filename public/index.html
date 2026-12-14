@@ -444,7 +444,9 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 4px;
     }
+    .hero-pills { display: flex; align-items: center; gap: 4px; }
     .hero-label { font-size: 10.5px; font-weight: 700; color: var(--ink-3); }
     .hero-pill {
       font-family: "SF Mono", ui-monospace, Menlo, monospace;
@@ -455,6 +457,13 @@
       background: var(--pill-soft);
       color: var(--ink-2);
     }
+    .cost-pill {
+      cursor: pointer;
+      color: var(--green);
+      background: rgba(29, 185, 84, 0.13);
+      transition: transform 0.12s ease, opacity 0.15s ease;
+    }
+    .cost-pill:hover { transform: scale(1.04); }
 
     .hero-val-row {
       display: flex;
@@ -561,6 +570,28 @@
       width: 1px;
       height: 100%;
       background: rgba(255, 255, 255, 0.25);
+    }
+    .quota-sub-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 9px;
+      font-weight: 700;
+      color: var(--ink-2);
+    }
+    .quota-sub-track {
+      flex: 1;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--track);
+      overflow: hidden;
+    }
+    .quota-sub-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--blue), var(--teal));
+      transition: width 0.6s ease;
     }
 
     /* 4-Engine Breakdown */
@@ -691,6 +722,118 @@
       border: 1px solid var(--rim);
       position: relative;
       overflow: hidden;
+      cursor: pointer;
+      transition: transform 0.12s ease, border-color 0.18s ease, background 0.18s ease;
+    }
+    .sess-card:hover {
+      border-color: var(--blue);
+      transform: translateY(-1px);
+    }
+    .sess-right {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+    .jump-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 7px;
+      border: 1px solid var(--hairline);
+      background: var(--pill-soft);
+      color: var(--ink-2);
+      font-size: 11px;
+      font-weight: 800;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+    .jump-btn:hover {
+      background: var(--blue);
+      color: #fff;
+      border-color: var(--blue);
+    }
+    body.theme-cyber .jump-btn:hover { color: #03060e; }
+
+    /* Session Detail Modal */
+    .detail-mask {
+      position: fixed;
+      inset: 0;
+      z-index: 95;
+      background: rgba(6, 10, 22, 0.45);
+      backdrop-filter: blur(8px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+    }
+    .detail-mask.open { display: flex; }
+    .detail-box {
+      width: min(560px, 92vw);
+      max-height: 84vh;
+      border-radius: 18px;
+      background: var(--glass);
+      border: 1px solid var(--rim);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow: hidden;
+    }
+    .detail-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .detail-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+    }
+    .detail-title {
+      font-size: 13.5px;
+      font-weight: 800;
+      color: var(--ink-1);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .detail-meta {
+      font-size: 10.5px;
+      color: var(--ink-3);
+      font-weight: 600;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .detail-action-box {
+      padding: 9px 11px;
+      border-radius: 11px;
+      background: var(--glass-lo);
+      border: 1px solid var(--hairline);
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--ink-1);
+      max-height: 92px;
+      overflow-y: auto;
+      word-break: break-word;
+    }
+    .detail-feed {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 120px;
+      overflow-y: auto;
+    }
+    .detail-foot {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
     }
     .sess-card::before {
       content: "";
@@ -1095,7 +1238,18 @@
 
       <div class="set-row">
         <div>
-          <div class="set-label">版本与自动更新 · <span id="verLabel">v1.0.5</span></div>
+          <div class="set-label">Claude 官方探针（0 秒待确认）</div>
+          <div class="set-desc">自动写入/清理 ~/.claude/settings.json 的 Hook</div>
+        </div>
+        <label class="switch">
+          <input id="optClaudeHook" type="checkbox" onchange="onToggleClaudeHook(this.checked)" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="set-row">
+        <div>
+          <div class="set-label">版本与自动更新 · <span id="verLabel">v1.0.6</span></div>
           <div id="updateStatus" class="set-desc">GitHub: Luca-su02/ai-cockpit</div>
         </div>
         <div class="choice-pills">
@@ -1108,6 +1262,27 @@
         <button class="ctrl-btn" style="flex:1;justify-content:center;background:var(--pill-soft);height:30px;" onclick="nativeAction('snapSecondary');closeSettings()">贴合副屏</button>
         <button class="ctrl-btn" style="flex:1;justify-content:center;background:var(--pill-soft);height:30px;" onclick="testAlert()">✨ 试听</button>
         <button class="ctrl-btn" style="flex:1;justify-content:center;background:rgba(255,77,79,0.14);color:var(--coral);height:30px;" onclick="quitApp()">退出</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Session Detail Modal -->
+  <div id="detailMask" class="detail-mask" onclick="if(event.target===this) closeDetail()">
+    <div class="detail-box">
+      <div class="detail-head">
+        <div class="detail-title-wrap">
+          <div id="detIcon" class="eng-icon"></div>
+          <div id="detTitle" class="detail-title">任务详情</div>
+        </div>
+        <span id="detState" class="state-tag idle">待机</span>
+        <button class="close-btn" onclick="closeDetail()">✕</button>
+      </div>
+      <div id="detMeta" class="detail-meta"></div>
+      <div id="detAction" class="detail-action-box"></div>
+      <div id="detFeed" class="detail-feed scroll-area"></div>
+      <div class="detail-foot">
+        <button class="ctrl-btn" style="background:var(--pill-soft);height:28px;" onclick="closeDetail()">关闭</button>
+        <button id="detJumpBtn" class="ctrl-btn" style="background:var(--blue);color:#fff;height:28px;" onclick="focusFromDetail()">↗ 切到对应窗口</button>
       </div>
     </div>
   </div>
@@ -1148,7 +1323,10 @@
           <div class="hero-tile">
             <div class="hero-top">
               <span class="hero-label">今日新耗 TOKEN</span>
-              <span id="cacheVal" class="hero-pill">缓存 0</span>
+              <div class="hero-pills">
+                <span id="costVal" class="hero-pill cost-pill" onclick="toggleCurrency()" title="点击切换人民币 / 美元（按官方 API 挂牌价估算）">≈ ¥0.00</span>
+                <span id="cacheVal" class="hero-pill">缓存 0</span>
+              </div>
             </div>
             <div class="hero-val-row">
               <span id="todayVal" class="hero-num">0</span>
@@ -1166,6 +1344,11 @@
             <div class="quota-bar-track">
               <div id="quotaFill" class="quota-bar-fill" style="width:0%"></div>
               <div class="quota-ticks"><span></span><span></span><span></span></div>
+            </div>
+            <div id="quotaSubRow" class="quota-sub-row hidden">
+              <span id="quotaSubLabel">5h窗口 0%</span>
+              <div class="quota-sub-track"><div id="quotaSubFill" class="quota-sub-fill" style="width:0%"></div></div>
+              <span id="quotaSubReset">--</span>
             </div>
             <div class="quota-foot">
               <span id="quotaUsed">等待数据</span>
@@ -1248,10 +1431,47 @@
   </div>
 
   <script>
-    const APP_VERSION = '1.0.5';
+    const APP_VERSION = '1.0.6';
     const GITHUB_REPO = 'Luca-su02/ai-cockpit';
     let latestRelease = null;
     let state = null;
+    let currencyMode = localStorage.getItem('ai_hud_currency') || 'CNY';
+    let activeDetailSession = null;
+    const USD_TO_CNY = 7.25;
+    // Reference public API list rates ($ per 1M tokens: [input, cacheRead, output])
+    const API_RATES = {
+      antigravity: [1.25, 0.31, 10.0],
+      codex:       [2.0,  0.50, 8.0],
+      claude:      [3.0,  0.30, 15.0],
+      grok:        [3.0,  0.75, 15.0],
+      deepseek:    [0.27, 0.07, 1.10]
+    };
+
+    function estimateCostUSD(engines) {
+      let usd = 0;
+      for (const [k, rates] of Object.entries(API_RATES)) {
+        const st = engines?.[k];
+        if (!st) continue;
+        usd += ((st.input || 0) * rates[0] + (st.cache || 0) * rates[1] + (st.output || 0) * rates[2]) / 1e6;
+      }
+      return usd;
+    }
+
+    function fmtCost(usd) {
+      if (currencyMode === 'USD') {
+        return usd < 0.01 && usd > 0 ? '≈ $0.01' : `≈ $${usd.toFixed(2)}`;
+      }
+      const cny = usd * USD_TO_CNY;
+      return cny < 0.01 && cny > 0 ? '≈ ¥0.01' : `≈ ¥${cny.toFixed(2)}`;
+    }
+
+    function toggleCurrency() {
+      currencyMode = currencyMode === 'CNY' ? 'USD' : 'CNY';
+      localStorage.setItem('ai_hud_currency', currencyMode);
+      if (state) {
+        document.getElementById('costVal').textContent = fmtCost(estimateCostUSD(state.summary?.engines));
+      }
+    }
     let currentSkin = localStorage.getItem('ai_hud_skin') || 'hud';
     let currentTheme = localStorage.getItem('ai_hud_theme') || 'light';
     let selectedEngine = localStorage.getItem('ai_hud_selected_eng') || 'codex';
@@ -1465,6 +1685,10 @@
       const resetEl = document.getElementById('quotaReset');
       const valEl = document.getElementById('quotaVal');
       const fillEl = document.getElementById('quotaFill');
+      const subRow = document.getElementById('quotaSubRow');
+      const subLabel = document.getElementById('quotaSubLabel');
+      const subFill = document.getElementById('quotaSubFill');
+      const subReset = document.getElementById('quotaSubReset');
       const engStats = data.summary.engines || {};
       const meta = ENG_DEF[selectedEngine] || ENG_DEF.codex;
 
@@ -1472,23 +1696,40 @@
       valEl.style.color = meta.color;
       fillEl.style.background = meta.grad;
 
-      if (selectedEngine === 'codex' && data.summary.codexRateLimit) {
-        const rl = data.summary.codexRateLimit;
+      const liveRLMap = {
+        codex: data.summary.codexRateLimit,
+        claude: data.summary.claudeRateLimit,
+        antigravity: data.summary.agyRateLimit
+      };
+      const rl = liveRLMap[selectedEngine];
+
+      if (rl && typeof rl.usedPercent === 'number') {
         const pct = Math.min(100, Math.max(0, Number(rl.usedPercent || 0)));
-        const st = engStats.codex || { total: 0 };
+        const st = engStats[selectedEngine] || { total: 0 };
         const isFull = rl.limitReached || pct >= 100;
-        titleEl.textContent = rl.source === 'live' ? 'CODEX 实时周配额' : 'CODEX 官方周配额';
+        const nameUpper = meta.short.toUpperCase();
+        titleEl.textContent = rl.source === 'live' ? `${nameUpper} 实时周配额` : `${nameUpper} 官方周配额`;
         valEl.textContent = `${Math.round(pct)}%`;
         if (isFull) {
           valEl.style.color = 'var(--coral)';
           fillEl.style.background = 'linear-gradient(90deg,var(--amber),var(--coral))';
         }
-        usedEl.textContent = (typeof rl.shortUsedPercent === 'number')
-          ? `${rl.shortWindowHours || 5}h窗口 ${Math.round(rl.shortUsedPercent)}% · 今日 ${fmtNum(st.total || 0)}`
-          : `今日 ${fmtNum(st.total || 0)}`;
-        resetEl.textContent = rl.resetExpired ? '周期已重置' : fmtReset(rl.resetsAt);
         fillEl.style.width = `${Math.max(3, pct)}%`;
+        usedEl.textContent = `今日 ${fmtNum(st.total || 0)}`;
+        resetEl.textContent = rl.resetExpired ? '周期已重置' : fmtReset(rl.resetsAt);
+
+        if (typeof rl.shortUsedPercent === 'number') {
+          const sp = Math.min(100, Math.max(0, Number(rl.shortUsedPercent || 0)));
+          subRow.classList.remove('hidden');
+          subLabel.textContent = `${rl.shortWindowHours || 5}h窗口 ${Math.round(sp)}%`;
+          subFill.style.width = `${Math.max(sp > 0 ? 4 : 0, sp)}%`;
+          subFill.style.background = sp >= 90 ? 'linear-gradient(90deg,var(--amber),var(--coral))' : meta.grad;
+          subReset.textContent = rl.shortResetsAt ? fmtReset(rl.shortResetsAt) : '';
+        } else {
+          subRow.classList.add('hidden');
+        }
       } else {
+        subRow.classList.add('hidden');
         const st = engStats[selectedEngine] || { total: 0, cycleTotal: 0 };
         const used = st.cycleTotal || st.total || 0;
         const capM = budgetCaps[selectedEngine] || 5;
@@ -1542,6 +1783,86 @@
       } catch {}
     }
 
+    async function onToggleClaudeHook(val) {
+      if (window.webkit?.messageHandlers?.cockpit) {
+        nativeAction('setClaudeHook', !!val);
+        showIsland(val ? '✅ 已启用 Claude 0 秒官方探针' : '已清理 Claude 官方探针', val ? 'done' : 'idle');
+        return;
+      }
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ claudeHook: !!val })
+        });
+        const j = await res.json();
+        document.getElementById('optClaudeHook').checked = !!j.claudeHook;
+        showIsland(j.claudeHook ? '✅ 已启用 Claude 0 秒官方探针' : '已清理 Claude 官方探针', j.claudeHook ? 'done' : 'idle');
+      } catch {}
+    }
+
+    function focusEngine(engine, ev) {
+      if (ev) ev.stopPropagation();
+      if (!engine) return;
+      if (window.webkit?.messageHandlers?.cockpit) {
+        nativeAction('focusEngine', engine);
+      } else {
+        fetch('/api/focus', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ engine })
+        }).catch(() => {});
+      }
+      const label = ENG_DEF[engine]?.short || engine;
+      showIsland(`↗ 正在切回 ${label} 窗口`, 'working');
+    }
+
+    function openDetail(id) {
+      if (!state?.sessions) return;
+      const s = state.sessions.find((x) => x.id === id);
+      if (!s) return;
+      activeDetailSession = s;
+      const iconEl = document.getElementById('detIcon');
+      iconEl.className = `eng-icon ${s.engine}`;
+      iconEl.innerHTML = ICONS[s.engine] || '';
+      document.getElementById('detTitle').textContent = s.title || '任务详情';
+      const stEl = document.getElementById('detState');
+      stEl.className = `state-tag ${s.status}`;
+      stEl.textContent = statusZh(s.status);
+      document.getElementById('detMeta').innerHTML = `
+        <span>引擎: ${esc(s.engineLabel)}</span>
+        <span>模型: ${esc(s.model)}</span>
+        <span>Token: ${fmtNum(s.tokens || 0)}</span>
+        <span>活跃: ${fmtAgo(s.lastActivityAt)}</span>
+      `;
+      document.getElementById('detAction').textContent = s.lastAction || '就绪';
+      const relFeed = (state.feed || []).filter((f) => f.engine === s.engine).slice(0, 6);
+      document.getElementById('detFeed').innerHTML = relFeed.map((f) => `
+        <div class="feed-row">
+          <span class="feed-tag ${f.engine}">${engShort(f.engine)}</span>
+          <span class="feed-time">${fmtTime(f.ts)}</span>
+          <span class="feed-msg">${esc(f.text)}</span>
+        </div>
+      `).join('') || `<div class="set-desc">暂无近期动态</div>`;
+      document.getElementById('detailMask').classList.add('open');
+    }
+
+    function closeDetail() {
+      document.getElementById('detailMask').classList.remove('open');
+      activeDetailSession = null;
+    }
+
+    function focusFromDetail() {
+      if (activeDetailSession?.engine) {
+        focusEngine(activeDetailSession.engine);
+      }
+      closeDetail();
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { closeDetail(); closeSettings(); }
+    });
+
     async function openSettings() {
       document.getElementById('drawerMask').classList.add('open');
       if (window.webkit?.messageHandlers?.cockpit) {
@@ -1552,6 +1873,9 @@
         const res = await fetch('/api/settings');
         const j = await res.json();
         document.getElementById('optAutoStart').checked = !!j.autoStart;
+        if (typeof j.claudeHook === 'boolean') {
+          document.getElementById('optClaudeHook').checked = j.claudeHook;
+        }
       } catch {}
     }
     function closeSettings() { document.getElementById('drawerMask').classList.remove('open'); }
@@ -1602,7 +1926,7 @@
       const el = document.getElementById('sessStack');
       const prevScroll = el.scrollTop;
       el.innerHTML = filtered.map((s) => `
-        <div class="sess-card is-${s.status}">
+        <div class="sess-card is-${s.status}" onclick="openDetail('${esc(s.id)}')">
           <div class="sess-main">
             <div class="eng-icon ${s.engine}">${ICONS[s.engine] || ''}</div>
             <div class="sess-body">
@@ -1617,7 +1941,10 @@
               </div>
             </div>
           </div>
-          <span class="state-tag ${s.status}">${statusZh(s.status)}</span>
+          <div class="sess-right">
+            <span class="state-tag ${s.status}">${statusZh(s.status)}</span>
+            <button class="jump-btn" title="切到 ${esc(s.engineLabel)} 窗口" onclick="focusEngine('${esc(s.engine)}', event)">↗</button>
+          </div>
         </div>
       `).join('') || `<div class="sess-card"><div class="sess-title" style="color:var(--ink-3)">暂无符合条件的会话</div></div>`;
       el.scrollTop = prevScroll;
@@ -1640,6 +1967,7 @@
       document.getElementById('pxBurnChip').textContent = `${fmtNum(burn)} tok/m`;
       document.getElementById('heroRate').textContent = `⚡ ${fmtNum(burn)}/m`;
       document.getElementById('todayVal').textContent = fmtNum(totalToday);
+      document.getElementById('costVal').textContent = fmtCost(estimateCostUSD(data.summary.engines));
       document.getElementById('cacheVal').textContent = `缓存 ${fmtNum(cacheToday)}`;
       document.getElementById('pxToday').textContent = fmtNum(totalToday);
 
@@ -1979,6 +2307,9 @@
       if (typeof cfg.coverMenuBar === 'boolean') {
         coverMenuBar = cfg.coverMenuBar;
         document.getElementById('optCoverMenu').checked = coverMenuBar;
+      }
+      if (typeof cfg.claudeHook === 'boolean') {
+        document.getElementById('optClaudeHook').checked = cfg.claudeHook;
       }
     };
 

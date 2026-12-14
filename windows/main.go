@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -299,6 +301,314 @@ type Collector struct {
 	liveCodexQuota      map[string]any
 	lastQuotaFetch      int64
 	fetchingQuota       bool
+	liveClaudeQuota     map[string]any
+	lastClaudeFetch     int64
+	fetchingClaude      bool
+	liveAgyQuota        map[string]any
+	lastAgyFetch        int64
+	fetchingAgy         bool
+}
+
+func parseFlexibleQuota(obj map[string]any) map[string]any {
+	root := obj
+	if rl, ok := obj["rate_limit"].(map[string]any); ok {
+		root = rl
+	} else if u, ok := obj["usage"].(map[string]any); ok {
+		root = u
+	}
+	var wk, sh map[string]any
+	for _, k := range []string{"seven_day", "secondary_window", "weekly"} {
+		if m, ok := root[k].(map[string]any); ok {
+			wk = m
+			break
+		}
+	}
+	for _, k := range []string{"five_hour", "primary_window", "short"} {
+		if m, ok := root[k].(map[string]any); ok {
+			sh = m
+			break
+		}
+	}
+	mainWin := wk
+	if mainWin == nil {
+		mainWin = sh
+	}
+	if mainWin == nil {
+		mainWin = root
+	}
+	pctOf := func(m map[string]any) (float64, bool) {
+		for _, k := range []string{"used_percent", "usedPercent", "utilization"} {
+			if f, ok := m[k].(float64); ok {
+				return f, true
+			}
+		}
+		for _, k := range []string{"remaining_percent", "remainingPercent"} {
+			if f, ok := m[k].(float64); ok {
+				v := 100.0 - f
+				if v < 0 {
+					v = 0
+				}
+				if v > 100 {
+					v = 100
+				}
+				return v, true
+			}
+		}
+		return 0, false
+	}
+	mainPct, ok := pctOf(mainWin)
+	if !ok {
+		return nil
+	}
+	lr, _ := root["limit_reached"].(bool)
+	out := map[string]any{
+		"usedPercent":  mainPct,
+		"limitReached": lr || mainPct >= 100.0,
+		"source":       "live",
+	}
+	for _, k := range []string{"resets_at", "reset_at", "resetsAt"} {
+		if v, exists := mainWin[k]; exists && v != nil {
+			if ms := parseTsMs(v, 0); ms > 0 {
+				out["resetsAt"] = ms
+				break
+			}
+		}
+	}
+	if wk != nil && sh != nil {
+		if sp, ok := pctOf(sh); ok {
+			out["shortUsedPercent"] = sp
+			hrs := 5
+			if s := intVal(sh["limit_window_seconds"]); s > 0 {
+				hrs = max(1, s/3600)
+			}
+			out["shortWindowHours"] = hrs
+			for _, k := range []string{"resets_at", "reset_at", "resetsAt"} {
+				if v, exists := sh[k]; exists && v != nil {
+					if ms := parseTsMs(v, 0); ms > 0 {
+						out["shortResetsAt"] = ms
+						break
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (c *Collector) maybeRefreshClaudeQuota() {
+	now := time.Now().Unix()
+	c.quotaMu.Lock()
+	if c.fetchingClaude || now-c.lastClaudeFetch < 180 {
+		c.quotaMu.Unlock()
+		return
+	}
+	c.fetchingClaude = true
+	c.lastClaudeFetch = now
+	c.quotaMu.Unlock()
+
+	go func() {
+		defer func() {
+			c.quotaMu.Lock()
+			c.fetchingClaude = false
+			c.quotaMu.Unlock()
+		}()
+		credPath := filepath.Join(c.home, ".claude", ".credentials.json")
+		raw, err := os.ReadFile(credPath)
+		if err != nil {
+			return
+		}
+		var root map[string]any
+		if json.Unmarshal(raw, &root) != nil {
+			return
+		}
+		oauth, _ := root["claudeAiOauth"].(map[string]any)
+		token := strVal(oauth["accessToken"])
+		if token == "" {
+			return
+		}
+		req, err := http.NewRequest("GET", "https://api.anthropic.com/api/oauth/usage", nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "AI-Cockpit/1.0.6")
+		client := &http.Client{Timeout: 8 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return
+		}
+		var body map[string]any
+		if json.NewDecoder(resp.Body).Decode(&body) != nil {
+			return
+		}
+		if parsed := parseFlexibleQuota(body); parsed != nil {
+			c.quotaMu.Lock()
+			c.liveClaudeQuota = parsed
+			c.quotaMu.Unlock()
+		}
+	}()
+}
+
+func (c *Collector) maybeRefreshAgyQuota() {
+	now := time.Now().Unix()
+	c.quotaMu.Lock()
+	if c.fetchingAgy || now-c.lastAgyFetch < 180 {
+		c.quotaMu.Unlock()
+		return
+	}
+	c.fetchingAgy = true
+	c.lastAgyFetch = now
+	c.quotaMu.Unlock()
+
+	go func() {
+		defer func() {
+			c.quotaMu.Lock()
+			c.fetchingAgy = false
+			c.quotaMu.Unlock()
+		}()
+		agyBin, err := exec.LookPath("agy")
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, agyBin, "usage", "--json").Output()
+		if err != nil {
+			return
+		}
+		var body map[string]any
+		if json.Unmarshal(out, &body) != nil {
+			return
+		}
+		if parsed := parseFlexibleQuota(body); parsed != nil {
+			c.quotaMu.Lock()
+			c.liveAgyQuota = parsed
+			c.quotaMu.Unlock()
+		}
+	}()
+}
+
+func (c *Collector) readClaudeHookEvents() map[string]map[string]any {
+	p := filepath.Join(c.home, ".ai-cockpit", "claude-hooks.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var out map[string]map[string]any
+	if json.Unmarshal(raw, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+const winClaudeHookTag = "ai-cockpit-claude-hook.ps1"
+
+func isWinClaudeHookEnabled(home string) bool {
+	p := filepath.Join(home, ".claude", "settings.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(raw), winClaudeHookTag)
+}
+
+func setWinClaudeHook(home string, enabled bool) bool {
+	settingsPath := filepath.Join(home, ".claude", "settings.json")
+	cockpitDir := filepath.Join(home, ".ai-cockpit")
+	scriptPath := filepath.Join(cockpitDir, winClaudeHookTag)
+	statePath := filepath.Join(cockpitDir, "claude-hooks.json")
+
+	root := map[string]any{}
+	if raw, err := os.ReadFile(settingsPath); err == nil {
+		_ = json.Unmarshal(raw, &root)
+	}
+	hooks, _ := root["hooks"].(map[string]any)
+	if hooks == nil {
+		hooks = map[string]any{}
+	}
+	events := []string{"PermissionRequest", "Stop", "PostToolUse", "UserPromptSubmit"}
+	for _, ev := range events {
+		if arr, ok := hooks[ev].([]any); ok {
+			var kept []any
+			for _, item := range arr {
+				m, _ := item.(map[string]any)
+				sub, _ := m["hooks"].([]any)
+				ours := false
+				for _, s := range sub {
+					if sm, ok := s.(map[string]any); ok && strings.Contains(strVal(sm["command"]), winClaudeHookTag) {
+						ours = true
+					}
+				}
+				if !ours {
+					kept = append(kept, item)
+				}
+			}
+			if len(kept) == 0 {
+				delete(hooks, ev)
+			} else {
+				hooks[ev] = kept
+			}
+		}
+	}
+
+	if enabled {
+		_ = os.MkdirAll(cockpitDir, 0755)
+		ps := `param($evName)
+$raw = [Console]::In.ReadToEnd()
+try { $d = $raw | ConvertFrom-Json } catch { $d = @{} }
+$sid = $d.session_id
+if (-not $sid) { exit 0 }
+$en = if ($d.hook_event_name) { $d.hook_event_name } else { $evName }
+$ev = switch ($en) { "PermissionRequest" { "waiting" } "Stop" { "done" } default { "working" } }
+$p = Join-Path $HOME ".ai-cockpit\claude-hooks.json"
+$st = @{}
+if (Test-Path $p) {
+  try {
+    $obj = Get-Content $p -Raw | ConvertFrom-Json
+    $obj.PSObject.Properties | ForEach-Object { $st[$_.Name] = $_.Value }
+  } catch {}
+}
+$nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$st[$sid] = @{ event = $ev; tool = ($d.tool_name + ""); ts = $nowMs }
+$st | ConvertTo-Json -Depth 4 -Compress | Set-Content -Path $p -Encoding UTF8
+`
+		_ = os.WriteFile(scriptPath, []byte(ps), 0644)
+		for _, ev := range events {
+			var list []any
+			if cur, ok := hooks[ev].([]any); ok {
+				list = cur
+			}
+			list = append(list, map[string]any{
+				"matcher": "",
+				"hooks": []any{map[string]any{
+					"type":    "command",
+					"command": fmt.Sprintf(`powershell -NoProfile -ExecutionPolicy Bypass -File "%s" %s`, scriptPath, ev),
+				}},
+			})
+			hooks[ev] = list
+		}
+		root["hooks"] = hooks
+	} else {
+		if len(hooks) == 0 {
+			delete(root, "hooks")
+		} else {
+			root["hooks"] = hooks
+		}
+		_ = os.Remove(scriptPath)
+		_ = os.Remove(statePath)
+	}
+
+	_ = os.MkdirAll(filepath.Dir(settingsPath), 0755)
+	if out, err := json.MarshalIndent(root, "", "  "); err == nil {
+		_ = os.WriteFile(settingsPath, out, 0644)
+	}
+	return isWinClaudeHookEnabled(home)
 }
 
 func (c *Collector) maybeRefreshCodexQuota() {
@@ -338,7 +648,7 @@ func (c *Collector) maybeRefreshCodexQuota() {
 		}
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "AI-Cockpit/1.0.5")
+		req.Header.Set("User-Agent", "AI-Cockpit/1.0.6")
 		if acct := strVal(tokens["account_id"]); acct != "" {
 			req.Header.Set("ChatGPT-Account-Id", acct)
 		}
@@ -380,6 +690,9 @@ func (c *Collector) maybeRefreshCodexQuota() {
 		if sec != nil && pri != nil {
 			out["shortUsedPercent"] = pri["used_percent"]
 			out["shortWindowHours"] = max(1, intVal(pri["limit_window_seconds"])/3600)
+			if sra, ok := pri["reset_at"].(float64); ok {
+				out["shortResetsAt"] = int64(sra * 1000)
+			}
 		}
 		c.quotaMu.Lock()
 		c.liveCodexQuota = out
@@ -402,6 +715,7 @@ func newCollector() *Collector {
 }
 
 func (c *Collector) collectAntigravity() engineResult {
+	c.maybeRefreshAgyQuota()
 	res := engineResult{tokens: map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0}}
 	brainDir := filepath.Join(c.home, ".gemini", "antigravity", "brain")
 	dirs, err := os.ReadDir(brainDir)
@@ -790,6 +1104,8 @@ func (c *Collector) collectCodex() engineResult {
 }
 
 func (c *Collector) collectClaude() engineResult {
+	c.maybeRefreshClaudeQuota()
+	hookEvents := c.readClaudeHookEvents()
 	res := engineResult{tokens: map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0}}
 	dir := filepath.Join(c.home, ".claude", "projects")
 	nowMs := time.Now().UnixMilli()
@@ -906,6 +1222,30 @@ func (c *Collector) collectClaude() engineResult {
 			lastAction = "⚠️ 等待你批准工具执行"
 		} else if claudeDone {
 			claudeExplicit = "done"
+		}
+		if hookEvents != nil {
+			if h, ok := hookEvents[id]; ok {
+				hTs := parseTsMs(h["ts"], 0)
+				if hTs >= lastMs-2000 && (nowMs-hTs) < 600_000 {
+					ev := strings.ToLower(strVal(h["event"]))
+					if hTs > lastMs {
+						lastMs = hTs
+					}
+					switch ev {
+					case "waiting":
+						claudeExplicit = "waiting"
+						if tool := strVal(h["tool"]); tool != "" {
+							lastAction = "⚠️ 等待你批准工具: " + tool
+						} else {
+							lastAction = "⚠️ 等待你批准工具执行"
+						}
+					case "done":
+						claudeExplicit = "done"
+					case "working":
+						claudeExplicit = "working"
+					}
+				}
+			}
 		}
 
 		res.sessions = append(res.sessions, map[string]any{
@@ -1233,6 +1573,24 @@ func (c *Collector) buildSnapshot() []byte {
 	if cdx.rateLimit != nil {
 		summary["codexRateLimit"] = cdx.rateLimit
 	}
+	c.quotaMu.RLock()
+	crl := c.liveClaudeQuota
+	arl := c.liveAgyQuota
+	c.quotaMu.RUnlock()
+	if crl != nil {
+		if ra, ok := crl["resetsAt"].(int64); ok && ra > 0 && ra < nowMs {
+			crl["usedPercent"] = 0.0
+			crl["resetExpired"] = true
+		}
+		summary["claudeRateLimit"] = crl
+	}
+	if arl != nil {
+		if ra, ok := arl["resetsAt"].(int64); ok && ra > 0 && ra < nowMs {
+			arl["usedPercent"] = 0.0
+			arl["resetExpired"] = true
+		}
+		summary["agyRateLimit"] = arl
+	}
 
 	root := map[string]any{
 		"ts":          nowMs,
@@ -1328,15 +1686,33 @@ func main() {
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			var body struct {
-				AutoStart *bool `json:"autoStart"`
+				AutoStart  *bool `json:"autoStart"`
+				ClaudeHook *bool `json:"claudeHook"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			if body.AutoStart != nil {
 				setWinAutoStart(*body.AutoStart)
 			}
+			if body.ClaudeHook != nil {
+				setWinClaudeHook(collector.home, *body.ClaudeHook)
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"autoStart": isWinAutoStartEnabled()})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"autoStart":  isWinAutoStartEnabled(),
+			"claudeHook": isWinClaudeHookEnabled(collector.home),
+		})
+	})
+	mux.HandleFunc("/api/focus", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Engine string `json:"engine"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Engine != "" {
+			focusWinEngine(body.Engine)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 	mux.HandleFunc("/api/quit", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
