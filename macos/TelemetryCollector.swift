@@ -23,6 +23,9 @@ final class TelemetryCollector {
     private var summaryCache: [String: CachedSummary] = [:]
     private var burnHistory: [Int] = Array(repeating: 0, count: 16)
     private var lastBucket: Int = Int(Date().timeIntervalSince1970 / 15.0)
+    private var liveCodexQuota: [String: Any]? = nil
+    private var lastCodexQuotaFetch: Double = 0
+    private var isFetchingCodexQuota = false
 
     private static let cleanRegexes: [NSRegularExpression] = [
         "<ADDITIONAL_METADATA>[\\s\\S]*?</ADDITIONAL_METADATA>",
@@ -396,7 +399,61 @@ final class TelemetryCollector {
         return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
     }
 
+    // Live Codex Quota poller (reuses ~/.codex/auth.json OAuth token every 60s, non-blocking)
+    private func maybeRefreshCodexQuota() {
+        let now = Date().timeIntervalSince1970
+        if isFetchingCodexQuota || (now - lastCodexQuotaFetch) < 60.0 { return }
+        let authPath = (home as NSString).appendingPathComponent(".codex/auth.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: authPath)),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let tokens = root["tokens"] as? [String: Any],
+              let accessToken = tokens["access_token"] as? String, !accessToken.isEmpty else { return }
+
+        isFetchingCodexQuota = true
+        lastCodexQuotaFetch = now
+
+        var req = URLRequest(url: URL(string: "https://chatgpt.com/backend-api/wham/usage")!)
+        req.timeoutInterval = 8
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("AI-Cockpit/1.0.5", forHTTPHeaderField: "User-Agent")
+        if let acct = tokens["account_id"] as? String, !acct.isEmpty {
+            req.setValue(acct, forHTTPHeaderField: "ChatGPT-Account-Id")
+        }
+
+        URLSession.shared.dataTask(with: req) { [weak self] respData, response, _ in
+            defer { self?.isFetchingCodexQuota = false }
+            guard let self = self,
+                  let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let d = respData,
+                  let json = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                  let rl = json["rate_limit"] as? [String: Any] else { return }
+
+            let pri = rl["primary_window"] as? [String: Any]
+            let sec = rl["secondary_window"] as? [String: Any]
+            // Prefer weekly window (secondary if present, else primary) as main bar, and keep 5h window if both exist
+            let mainWin = sec ?? pri
+            guard let mw = mainWin else { return }
+
+            var out: [String: Any] = [
+                "usedPercent": (mw["used_percent"] as? NSNumber)?.doubleValue ?? 0,
+                "windowMinutes": self.intVal(mw["limit_window_seconds"]) / 60,
+                "limitReached": (rl["limit_reached"] as? Bool) ?? false,
+                "source": "live"
+            ]
+            if let ra = (mw["reset_at"] as? NSNumber)?.doubleValue {
+                out["resetsAt"] = ra * 1000.0
+            }
+            if sec != nil, let p = pri {
+                out["shortUsedPercent"] = (p["used_percent"] as? NSNumber)?.doubleValue ?? 0
+                out["shortWindowHours"] = max(1, self.intVal(p["limit_window_seconds"]) / 3600)
+            }
+            self.liveCodexQuota = out
+        }.resume()
+    }
+
     private func collectCodex() -> ([[String: Any]], [[String: Any]], [String: Int], [Int], [String: Any]?) {
+        maybeRefreshCodexQuota()
         let dir = (home as NSString).appendingPathComponent(".codex/sessions")
         var sessions: [[String: Any]] = []
         var seenThreadIds = Set<String>()
@@ -443,7 +500,7 @@ final class TelemetryCollector {
                 threadId = String(base[rng])
             }
             var model = "Codex"
-            var lastMs = f.mtimeMs
+            var lastMs: Double = 0
             var lastAction = "运行中"
             var sessTok = 0
             var fIn = 0, fCache = 0, fOut = 0, fTot = 0
@@ -454,9 +511,11 @@ final class TelemetryCollector {
 
             for e in entries {
                 let ts = parseTsMs(e["timestamp"], fallback: f.mtimeMs)
-                if ts > lastMs { lastMs = ts }
                 let type = e["type"] as? String ?? ""
                 let p = e["payload"] as? [String: Any] ?? [:]
+                let isMetaOnly = (type == "session_meta" || type == "turn_context" || type == "world_state")
+                    || (type == "event_msg" && (p["type"] as? String) == "thread_settings_applied")
+                if !isMetaOnly && ts > lastMs { lastMs = ts }
 
                 if type == "token_usage_record" {
                     if let tid = p["thread_id"] as? String { threadId = tid }
@@ -529,6 +588,7 @@ final class TelemetryCollector {
                 }
             }
 
+            if lastMs == 0 { lastMs = f.mtimeMs }
             var codexExplicit: String? = nil
             if pendingWait {
                 codexExplicit = "waiting"
@@ -562,7 +622,14 @@ final class TelemetryCollector {
                 sessions.append(s)
             }
         }
-        return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal], recent, rateLimit)
+        // Prefer live cloud quota from wham/usage over stale local log snapshot
+        var finalRateLimit = liveCodexQuota ?? rateLimit
+        if var rl = finalRateLimit, let ra = rl["resetsAt"] as? Double, ra > 0, ra < nowMs {
+            rl["usedPercent"] = 0.0
+            rl["resetExpired"] = true
+            finalRateLimit = rl
+        }
+        return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal], recent, finalRateLimit)
     }
 
     // 3. Claude Code

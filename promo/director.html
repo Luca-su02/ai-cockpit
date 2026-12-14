@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Cockpit Cyber Promo (15s)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-font-smoothing: antialiased; }
+    html, body {
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background: #03060f;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif;
+      color: #e8fcff;
+    }
+
+    .stage {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background:
+        radial-gradient(ellipse 70% 70% at 20% 15%, rgba(0, 240, 255, 0.16) 0%, transparent 60%),
+        radial-gradient(ellipse 65% 70% at 85% 85%, rgba(255, 42, 133, 0.16) 0%, transparent 60%),
+        #03060f;
+    }
+
+    /* Cyber perspective grid + subtle CRT scanlines */
+    .cyber-grid {
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(rgba(0, 240, 255, 0.075) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 240, 255, 0.075) 1px, transparent 1px);
+      background-size: 48px 48px;
+      pointer-events: none;
+    }
+    .scanlines {
+      position: absolute;
+      inset: 0;
+      background: repeating-linear-gradient(0deg, rgba(0,0,0,0.14) 0px, rgba(0,0,0,0.14) 1px, transparent 1px, transparent 4px);
+      pointer-events: none;
+      opacity: 0.4;
+    }
+
+    /* HUD frame corner ticks */
+    .hud-frame {
+      position: absolute;
+      inset: 34px;
+      pointer-events: none;
+      background:
+        linear-gradient(to right, #00f0ff 28px, transparent 28px) 0 0,
+        linear-gradient(to bottom, #00f0ff 28px, transparent 28px) 0 0,
+        linear-gradient(to left, #00f0ff 28px, transparent 28px) 100% 0,
+        linear-gradient(to bottom, #00f0ff 28px, transparent 28px) 100% 0,
+        linear-gradient(to right, #ff2a85 28px, transparent 28px) 0 100%,
+        linear-gradient(to top, #ff2a85 28px, transparent 28px) 0 100%,
+        linear-gradient(to left, #ff2a85 28px, transparent 28px) 100% 100%,
+        linear-gradient(to top, #ff2a85 28px, transparent 28px) 100% 100%;
+      background-repeat: no-repeat;
+      background-size: 28px 2px, 2px 28px;
+      opacity: 0.65;
+    }
+
+    .scene {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    /* Scene 1: Punchy 1.8s Cyber Slam */
+    .cyber-tag {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.28em;
+      color: #00f0ff;
+      text-shadow: 0 0 18px rgba(0, 240, 255, 0.7);
+      margin-bottom: 20px;
+    }
+    .cyber-logo {
+      font-size: 132px;
+      font-weight: 900;
+      letter-spacing: -0.04em;
+      background: linear-gradient(90deg, #00f0ff 0%, #ffffff 48%, #ff2a85 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      filter: drop-shadow(0 0 36px rgba(0, 240, 255, 0.42));
+    }
+    .cyber-sub {
+      font-size: 38px;
+      font-weight: 600;
+      color: #a5e6f5;
+      margin-top: 14px;
+      letter-spacing: 0.06em;
+    }
+
+    /* Scene 2 & 3: Hardware Monitor Showcase */
+    .top-cap {
+      position: absolute;
+      top: 72px;
+      left: 0;
+      right: 0;
+      text-align: center;
+    }
+    .cap-kicker {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      display: inline-block;
+      padding: 6px 20px;
+      border-radius: 6px;
+      border: 1px solid rgba(0, 240, 255, 0.55);
+      background: rgba(0, 240, 255, 0.10);
+      color: #00f0ff;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      margin-bottom: 14px;
+    }
+    .cap-kicker.amber {
+      border-color: rgba(255, 184, 0, 0.75);
+      background: rgba(255, 184, 0, 0.14);
+      color: #ffb800;
+    }
+    .cap-title {
+      font-size: 56px;
+      font-weight: 800;
+      color: #f0fdff;
+      text-shadow: 0 0 24px rgba(0, 240, 255, 0.28);
+    }
+
+    .mon-rig {
+      position: absolute;
+      top: 280px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .mon-bezel {
+      width: 1580px;
+      height: 610px;
+      padding: 16px;
+      border-radius: 20px;
+      background: linear-gradient(145deg, #10192b, #050811);
+      border: 2px solid rgba(0, 240, 255, 0.5);
+      box-shadow:
+        0 40px 110px rgba(0, 0, 0, 0.9),
+        0 0 80px rgba(0, 240, 255, 0.30);
+    }
+    .mon-screen {
+      width: 1548px;
+      height: 578px;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #03060e;
+    }
+    .mon-screen iframe {
+      width: 1280px;
+      height: 478px;
+      border: none;
+      transform: scale(1.2094);
+      transform-origin: top left;
+      display: block;
+    }
+
+    /* Scene 4: Fast Cyber Spec Strip */
+    .spec-strip {
+      display: flex;
+      gap: 32px;
+    }
+    .spec-box {
+      width: 470px;
+      padding: 46px 36px;
+      border-radius: 16px;
+      background: rgba(6, 14, 30, 0.85);
+      border: 1.5px solid rgba(0, 240, 255, 0.45);
+      box-shadow: 0 0 40px rgba(0, 240, 255, 0.16), inset 0 1px 0 rgba(0, 240, 255, 0.35);
+      text-align: center;
+    }
+    .spec-val {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 64px;
+      font-weight: 800;
+      margin-bottom: 12px;
+    }
+    .spec-lbl {
+      font-size: 26px;
+      color: #9ed9e8;
+      font-weight: 600;
+    }
+
+    /* Scene 5: Cyber Finale */
+    .cta-pill {
+      margin-top: 32px;
+      padding: 16px 40px;
+      border-radius: 10px;
+      border: 1.5px solid #00f0ff;
+      background: rgba(0, 240, 255, 0.12);
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 32px;
+      font-weight: 700;
+      color: #00f0ff;
+      box-shadow: 0 0 40px rgba(0, 240, 255, 0.32);
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div id="grid" class="cyber-grid"></div>
+    <div class="scanlines"></div>
+    <div class="hud-frame"></div>
+
+    <!-- Scene 1: 0.0 - 2.0s Instant Cyber Slam -->
+    <div id="sc1" class="scene">
+      <div class="cyber-tag">8:3 SECONDARY DISPLAY · MULTI-AGENT HUD</div>
+      <div class="cyber-logo">AI COCKPIT</div>
+      <div class="cyber-sub">五大 AI 引擎 · 副屏赛博实时指挥台</div>
+    </div>
+
+    <!-- Scene 2 & 3: 2.0 - 10.6s Cyber HUD -> Cyber Pixel + Alert -->
+    <div id="scMon" class="scene">
+      <div class="top-cap">
+        <div id="capKicker" class="cap-kicker">⚡ CYBER HUD · ZERO-INTRUSION</div>
+        <div id="capTitle" class="cap-title">Antigravity · Codex · Claude · Grok · DeepSeek</div>
+      </div>
+      <div id="monRig" class="mon-rig">
+        <div id="monBezel" class="mon-bezel">
+          <div class="mon-screen">
+            <iframe id="hudFrame" src="../public/index.html"></iframe>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Scene 4: 10.6 - 13.0s Specs Flash -->
+    <div id="scSpec" class="scene">
+      <div class="spec-strip">
+        <div class="spec-box">
+          <div class="spec-val" style="color:#00f0ff;text-shadow:0 0 24px rgba(0,240,255,0.5)">0 TOKEN</div>
+          <div class="spec-lbl">纯本地只读 · 零 API 消耗</div>
+        </div>
+        <div class="spec-box" style="border-color:rgba(0,255,157,0.5)">
+          <div class="spec-val" style="color:#00ff9d;text-shadow:0 0 24px rgba(0,255,157,0.5)">1.6 MB</div>
+          <div class="spec-lbl">macOS & Windows 零依赖原生</div>
+        </div>
+        <div class="spec-box" style="border-color:rgba(255,42,133,0.55)">
+          <div class="spec-val" style="color:#ff2a85;text-shadow:0 0 24px rgba(255,42,133,0.5)">AUTO</div>
+          <div class="spec-lbl">GitHub Releases 自动检查更新</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Scene 5: 13.0 - 15.0s Finale CTA -->
+    <div id="scEnd" class="scene">
+      <div class="cyber-logo" style="font-size:108px;">AI COCKPIT</div>
+      <div class="cyber-sub">开源免费 · 拖进副屏即用</div>
+      <div class="cta-pill">github.com/Luca-su02/ai-cockpit</div>
+    </div>
+  </div>
+
+  <script>
+    const frame = document.getElementById('hudFrame');
+    let phaseKey = '';
+    const clamp01 = (v) => Math.max(0, Math.min(1, v));
+    const easeOut = (x) => 1 - Math.pow(1 - clamp01(x), 3);
+    const env = (t, s, e, f = 0.22) => (t < s || t > e) ? 0 : Math.min(easeOut((t - s) / f), easeOut((e - t) / f));
+
+    function mockSnap(t, isWait) {
+      const now = Date.now();
+      return {
+        ts: now,
+        globalState: isWait ? 'waiting' : 'working',
+        counts: { working: isWait ? 2 : 3, waiting: isWait ? 1 : 0, done: 2, total: 5 },
+        summary: {
+          totalTokensToday: 2140000 + Math.round(t * 14000),
+          totalCacheToday: 88500000,
+          burnRatePerMin: isWait ? 9200 : 19400,
+          burnHistory: [5200, 9100, 14800, 11200, 17600, 21400, 16500, 13400, 18900, 22600, 17800, 15200, 19800, 18400, 20500, isWait ? 9200 : 19400],
+          weekResetAt: now + 5 * 86400000,
+          monthResetAt: now + 20 * 86400000,
+          codexRateLimit: { usedPercent: 24, windowMinutes: 10080, resetsAt: now + 6 * 86400000 },
+          engines: {
+            antigravity: { total: 720000, cache: 31000000, cycleTotal: 2250000 },
+            codex: { total: 960000, cache: 44000000, cycleTotal: 3400000 },
+            claude: { total: 280000, cache: 9600000, cycleTotal: 1150000 },
+            grok: { total: 180000, cache: 0, cycleTotal: 1920000 },
+            deepseek: { total: 240000, cache: 7200000, cycleTotal: 980000 }
+          }
+        },
+        system: { cpuPct: 16, memPct: 58 },
+        sessions: [
+          {
+            id: 'codex-1', engine: 'codex', engineLabel: 'Codex',
+            title: '重构支付网关并跑回归测试', model: 'gpt-6.2-sol',
+            status: isWait ? 'waiting' : 'working', lastActivityAt: now - 2000,
+            lastAction: isWait ? '⚠️ 等待你选择：是否直接部署到测试环境？' : '执行 cargo test --workspace 通过 48/48'
+          },
+          {
+            id: 'agy-1', engine: 'antigravity', engineLabel: 'Antigravity',
+            title: '构建 8:3 副屏 AI 驾驶舱', model: 'gemini-4-neon',
+            status: 'working', lastActivityAt: now - 3000,
+            lastAction: '⌘ swiftc -O Universal Binary (arm64 + x86_64)'
+          },
+          {
+            id: 'grok-1', engine: 'grok', engineLabel: 'Grok Build',
+            title: '排查订单退款对账差异', model: 'Grok',
+            status: 'working', lastActivityAt: now - 6000,
+            lastAction: '核对 128 笔退款流水，净额偏差 0.00 元'
+          },
+          {
+            id: 'dsh-1', engine: 'deepseek', engineLabel: 'DeepSeek',
+            title: '优化首页首屏渲染性能', model: 'deepseek-r2',
+            status: 'done', lastActivityAt: now - 48000,
+            lastAction: '已完成 · 共 6 轮 / 24 步'
+          },
+          {
+            id: 'cld-1', engine: 'claude', engineLabel: 'Claude',
+            title: '编写 OpenAPI 接口文档', model: 'claude-4.5-sonnet',
+            status: 'done', lastActivityAt: now - 82000,
+            lastAction: '已更新 docs/api-spec.yaml 并校验通过'
+          }
+        ],
+        feed: [
+          { ts: now - 1000, engine: 'codex', text: isWait ? '⚠️ 等待你选择：是否直接部署到测试环境？' : '执行 pytest tests/test_billing.py · 全部通过' },
+          { ts: now - 3000, engine: 'antigravity', text: '编译 macOS Universal + Windows x64 完成' },
+          { ts: now - 7000, engine: 'grok', text: '核对 128 笔退款流水，净额偏差 0.00 元' },
+          { ts: now - 12000, engine: 'deepseek', text: '首屏 LCP 从 2.4s 降至 0.85s' },
+          { ts: now - 18000, engine: 'claude', text: '已生成 14 个 REST 接口 Schema 定义' },
+          { ts: now - 25000, engine: 'codex', text: '修补并发锁竞争，压测 QPS 提升 38%' },
+          { ts: now - 32000, engine: 'antigravity', text: '发布 v1.0.4 到 GitHub Releases' }
+        ],
+        alerts: []
+      };
+    }
+
+    window.setPromoTime = function(t) {
+      document.getElementById('grid').style.backgroundPosition = `${t * 18}px ${t * 12}px`;
+
+      // Scene 1: 0 - 2.0s (Snappy!)
+      const o1 = env(t, 0.0, 2.05, 0.22);
+      const sc1 = document.getElementById('sc1');
+      sc1.style.opacity = o1;
+      sc1.style.transform = `scale(${1.08 - 0.08 * easeOut(t / 0.45)})`;
+
+      // Scene 2 & 3: 1.9 - 10.6s
+      const oM = env(t, 1.9, 10.65, 0.24);
+      document.getElementById('scMon').style.opacity = oM;
+      const slideY = (1 - easeOut((t - 1.9) / 0.45)) * 40;
+      document.getElementById('monRig').style.transform = `translateX(-50%) translateY(${slideY}px)`;
+
+      const win = frame.contentWindow;
+      if (win && win.onNativeSnapshot) {
+        if (t >= 1.9 && t < 6.2) {
+          document.getElementById('capKicker').className = 'cap-kicker';
+          document.getElementById('capKicker').textContent = '⚡ CYBER HUD · ZERO-INTRUSION';
+          document.getElementById('capTitle').textContent = 'Antigravity · Codex · Claude · Grok · DeepSeek';
+          document.getElementById('monBezel').style.borderColor = 'rgba(0, 240, 255, 0.6)';
+          document.getElementById('monBezel').style.boxShadow = '0 40px 110px rgba(0,0,0,0.9), 0 0 90px rgba(0,240,255,0.34)';
+          if (phaseKey !== 'cyber-hud') {
+            phaseKey = 'cyber-hud';
+            win.setTheme('cyber');
+            win.setSkin('hud');
+            win.selectEngine('codex');
+          }
+          if (t >= 4.1 && phaseKey === 'cyber-hud') {
+            phaseKey = 'cyber-hud-agy';
+            win.selectEngine('antigravity');
+          }
+          win.onNativeSnapshot(mockSnap(t, false));
+        } else if (t >= 6.2 && t < 10.65) {
+          const isWait = t >= 7.8;
+          document.getElementById('capKicker').className = isWait ? 'cap-kicker amber' : 'cap-kicker';
+          document.getElementById('capKicker').textContent = isWait ? '⚠️ APPROVAL ALERT · 秒级灵动岛提醒' : 'PIXEL STUDIO · 赛博像素工位';
+          document.getElementById('capTitle').textContent = isWait ? 'AI 需要人工确认？副屏瞬间高亮告警' : '双皮肤一键切换 · 实时监工';
+          document.getElementById('monBezel').style.borderColor = isWait ? 'rgba(255, 184, 0, 0.85)' : 'rgba(255, 42, 133, 0.6)';
+          document.getElementById('monBezel').style.boxShadow = isWait
+            ? '0 40px 110px rgba(0,0,0,0.9), 0 0 110px rgba(255,184,0,0.45)'
+            : '0 40px 110px rgba(0,0,0,0.9), 0 0 90px rgba(255,42,133,0.32)';
+          if (phaseKey !== 'cyber-pixel' && phaseKey !== 'cyber-pixel-wait') {
+            phaseKey = 'cyber-pixel';
+            win.setTheme('cyber');
+            win.setSkin('pixel');
+          }
+          win.onNativeSnapshot(mockSnap(t, isWait));
+          if (isWait && phaseKey === 'cyber-pixel') {
+            phaseKey = 'cyber-pixel-wait';
+            win.showIsland('⚠️ 等待确认 · 重构支付网关并跑回归测试', 'waiting');
+          }
+        }
+      }
+
+      // Scene 4: 10.5 - 13.0s
+      const oS = env(t, 10.5, 13.05, 0.22);
+      const scS = document.getElementById('scSpec');
+      scS.style.opacity = oS;
+      scS.style.transform = `scale(${0.95 + 0.05 * easeOut((t - 10.5) / 0.35)})`;
+
+      // Scene 5: 12.9 - 15.0s
+      const oE = t >= 12.9 ? easeOut((t - 12.9) / 0.28) * (t > 14.6 ? clamp01((15.0 - t) / 0.4) : 1) : 0;
+      document.getElementById('scEnd').style.opacity = oE;
+    };
+  </script>
+</body>
+</html>

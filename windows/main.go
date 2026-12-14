@@ -295,6 +295,96 @@ type Collector struct {
 	fileWriteAt         map[string]int64
 	burnHist            []int
 	lastBucket          int64
+	quotaMu             sync.RWMutex
+	liveCodexQuota      map[string]any
+	lastQuotaFetch      int64
+	fetchingQuota       bool
+}
+
+func (c *Collector) maybeRefreshCodexQuota() {
+	now := time.Now().Unix()
+	c.quotaMu.Lock()
+	if c.fetchingQuota || now-c.lastQuotaFetch < 60 {
+		c.quotaMu.Unlock()
+		return
+	}
+	c.fetchingQuota = true
+	c.lastQuotaFetch = now
+	c.quotaMu.Unlock()
+
+	go func() {
+		defer func() {
+			c.quotaMu.Lock()
+			c.fetchingQuota = false
+			c.quotaMu.Unlock()
+		}()
+		authPath := filepath.Join(c.home, ".codex", "auth.json")
+		raw, err := os.ReadFile(authPath)
+		if err != nil {
+			return
+		}
+		var auth map[string]any
+		if json.Unmarshal(raw, &auth) != nil {
+			return
+		}
+		tokens, _ := auth["tokens"].(map[string]any)
+		accessToken := strVal(tokens["access_token"])
+		if accessToken == "" {
+			return
+		}
+		req, err := http.NewRequest("GET", "https://chatgpt.com/backend-api/wham/usage", nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "AI-Cockpit/1.0.5")
+		if acct := strVal(tokens["account_id"]); acct != "" {
+			req.Header.Set("ChatGPT-Account-Id", acct)
+		}
+		client := &http.Client{Timeout: 8 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return
+		}
+		var body map[string]any
+		if json.NewDecoder(resp.Body).Decode(&body) != nil {
+			return
+		}
+		rl, _ := body["rate_limit"].(map[string]any)
+		if rl == nil {
+			return
+		}
+		pri, _ := rl["primary_window"].(map[string]any)
+		sec, _ := rl["secondary_window"].(map[string]any)
+		mainWin := sec
+		if mainWin == nil {
+			mainWin = pri
+		}
+		if mainWin == nil {
+			return
+		}
+		out := map[string]any{
+			"usedPercent":   mainWin["used_percent"],
+			"windowMinutes": intVal(mainWin["limit_window_seconds"]) / 60,
+			"limitReached":  rl["limit_reached"],
+			"source":        "live",
+		}
+		if ra, ok := mainWin["reset_at"].(float64); ok {
+			out["resetsAt"] = int64(ra * 1000)
+		}
+		if sec != nil && pri != nil {
+			out["shortUsedPercent"] = pri["used_percent"]
+			out["shortWindowHours"] = max(1, intVal(pri["limit_window_seconds"])/3600)
+		}
+		c.quotaMu.Lock()
+		c.liveCodexQuota = out
+		c.quotaMu.Unlock()
+	}()
 }
 
 func newCollector() *Collector {
@@ -495,6 +585,7 @@ func readFirstJSONLine(path string) map[string]any {
 }
 
 func (c *Collector) collectCodex() engineResult {
+	c.maybeRefreshCodexQuota()
 	res := engineResult{tokens: map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0}}
 	titleMap := map[string]string{}
 	idxPath := filepath.Join(c.home, ".codex", "session_index.jsonl")
@@ -541,7 +632,7 @@ func (c *Collector) collectCodex() engineResult {
 			threadId = m[1]
 		}
 		model := "Codex"
-		lastMs := f.mtimeMs
+		var lastMs int64 = 0
 		lastAction := "运行中"
 		sessTok := 0
 		pendingWait := false
@@ -549,11 +640,12 @@ func (c *Collector) collectCodex() engineResult {
 
 		for _, e := range entries {
 			ts := parseTsMs(e["timestamp"], f.mtimeMs)
-			if ts > lastMs {
-				lastMs = ts
-			}
 			tp := strVal(e["type"])
 			p, _ := e["payload"].(map[string]any)
+			isMetaOnly := tp == "session_meta" || tp == "turn_context" || tp == "world_state" || (tp == "event_msg" && p != nil && strVal(p["type"]) == "thread_settings_applied")
+			if !isMetaOnly && ts > lastMs {
+				lastMs = ts
+			}
 			if p == nil {
 				continue
 			}
@@ -673,11 +765,26 @@ func (c *Collector) collectCodex() engineResult {
 			codexExplicit = "done"
 		}
 
+		if lastMs == 0 {
+			lastMs = f.mtimeMs
+		}
 		res.sessions = append(res.sessions, map[string]any{
 			"id": "codex-" + threadId, "engine": "codex", "engineLabel": "Codex",
 			"title": cleanText(title, 36), "model": model, "status": inferStatus(lastMs, codexExplicit),
 			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
 		})
+	}
+	c.quotaMu.RLock()
+	liveRL := c.liveCodexQuota
+	c.quotaMu.RUnlock()
+	if liveRL != nil {
+		res.rateLimit = liveRL
+	}
+	if res.rateLimit != nil {
+		if ra, ok := res.rateLimit["resetsAt"].(int64); ok && ra > 0 && ra < nowMs {
+			res.rateLimit["usedPercent"] = 0.0
+			res.rateLimit["resetExpired"] = true
+		}
 	}
 	return res
 }
