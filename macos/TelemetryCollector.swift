@@ -187,7 +187,7 @@ final class TelemetryCollector {
         let age = (Date().timeIntervalSince1970 * 1000.0 - lastMs) / 1000.0
         if explicit == "waiting" && age < 600 { return "waiting" }
         if explicit == "done" {
-            if age < 3 { return "working" }
+            if age < 8 { return "working" }
             if age < 180 { return "done" }
             return "idle"
         }
@@ -365,6 +365,7 @@ final class TelemetryCollector {
             var pendingWait = false
             var agyDone = false
             var turnOpen = false
+            var activeBgTasks = 0
             var sessTok = 0
             var fIn = 0, fCache = 0, fOut = 0, fTot = 0, fWeek = 0
             var fFeed: [[String: Any]] = []
@@ -392,14 +393,30 @@ final class TelemetryCollector {
                     pendingWait = false
                     agyDone = false
                     turnOpen = true
+                    activeBgTasks = 0
                     let c = cleanText(e["content"] as? String, maxLen: 36)
                     if !c.isEmpty { title = c }
+                } else if type == "SYSTEM_MESSAGE" {
+                    let sysTxt = (e["content"] as? String ?? "").lowercased()
+                    if sysTxt.contains("stopped due to server restart") {
+                        activeBgTasks = 0
+                    } else if activeBgTasks > 0 {
+                        activeBgTasks -= 1
+                    }
+                    agyDone = false
+                    turnOpen = true
                 } else if type == "PLANNER_RESPONSE" {
                     let tcs = e["tool_calls"] as? [[String: Any]] ?? []
                     let hasAsk = tcs.contains {
                         let n = ($0["name"] as? String ?? "").lowercased()
                         return n.contains("ask_question") || n.contains("request_feedback")
                     }
+                    let bgCalls = tcs.filter {
+                        let n = ($0["name"] as? String ?? "").lowercased()
+                        return n == "invoke_subagent" || n == "run_workflow" || n == "schedule"
+                    }.count
+                    if bgCalls > 0 { activeBgTasks += bgCalls }
+
                     if hasAsk {
                         pendingWait = true
                         agyDone = false
@@ -411,8 +428,13 @@ final class TelemetryCollector {
                         turnOpen = true
                     } else if stUpper == "DONE" {
                         pendingWait = false
-                        agyDone = true
-                        turnOpen = false
+                        if activeBgTasks > 0 {
+                            agyDone = false
+                            turnOpen = true
+                        } else {
+                            agyDone = true
+                            turnOpen = false
+                        }
                     } else {
                         turnOpen = true
                     }
@@ -422,8 +444,15 @@ final class TelemetryCollector {
                         fFeed.append(["ts": ts, "engine": "antigravity", "kind": e["response"] != nil ? "reply" : "think", "text": resp])
                     }
                 } else if type == "GENERIC" {
-                    if stUpper == "DONE" { pendingWait = false }
-                    else if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
+                    let gTxt = (e["content"] as? String ?? "").lowercased()
+                    if stUpper == "RUNNING" || gTxt.contains("running as a background task") {
+                        activeBgTasks += 1
+                        agyDone = false
+                        turnOpen = true
+                        pendingWait = false
+                    } else if stUpper == "DONE" {
+                        pendingWait = false
+                    } else if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
                         pendingWait = true
                         turnOpen = true
                         lastAction = "⚠️ 等待你的确认"
@@ -449,6 +478,8 @@ final class TelemetryCollector {
             }
             if pendingWait {
                 explicit = "waiting"
+            } else if activeBgTasks > 0 {
+                explicit = "working"
             } else if agyDone {
                 explicit = "done"
             } else if turnOpen || ((entries.last?["status"] as? String ?? "").uppercased() == "RUNNING") {
@@ -614,7 +645,15 @@ final class TelemetryCollector {
             }
 
             let base = ((f.path as NSString).lastPathComponent as NSString).deletingPathExtension
-            if base.contains("_") { isSubagent = true }
+            if base.contains("_") {
+                isSubagent = true
+                if parentThreadId == nil, let prefix = base.split(separator: "_").first,
+                   let re = Self.uuidRe,
+                   let m = re.firstMatch(in: String(prefix), range: NSRange(prefix.startIndex..., in: prefix)),
+                   let rng = Range(m.range(at: 1), in: prefix) {
+                    parentThreadId = String(prefix[rng])
+                }
+            }
 
             var threadId = base
             if let re = Self.uuidRe, let m = re.firstMatch(in: base, range: NSRange(base.startIndex..., in: base)),
@@ -669,8 +708,8 @@ final class TelemetryCollector {
                             fRateLimit = rlObj
                             if ts >= rlTs { rlTs = ts; rateLimit = rlObj }
                         }
-                    } else if pt == "task_started" {
-                        pendingWait = false
+                    } else if pt == "task_started" || pt == "item_completed" {
+                        if pt == "task_started" { pendingWait = false }
                         taskDone = false
                         turnOpen = true
                     } else if pt == "task_complete" || pt == "turn_aborted" {
@@ -682,6 +721,19 @@ final class TelemetryCollector {
                         taskDone = false
                         turnOpen = true
                         lastAction = "⚠️ 等待你审批/确认操作"
+                    }
+                } else if type == "world_state" {
+                    if let st = p["state"] as? [String: Any],
+                       let cs = st["command_sessions"] as? [String: Any],
+                       let sessMap = cs["sessions"] as? [String: Any] {
+                        let anyRunning = sessMap.values.contains {
+                            if let d = $0 as? [String: Any], (d["status"] as? String ?? "").lowercased() == "running" { return true }
+                            return false
+                        }
+                        if anyRunning {
+                            taskDone = false
+                            turnOpen = true
+                        }
                     }
                 } else if type == "response_item", !isSubagent {
                     let pt = p["type"] as? String ?? ""
@@ -701,6 +753,9 @@ final class TelemetryCollector {
                             lastAction = formatTool(name, p["input"] ?? p["arguments"])
                             fFeed.append(["ts": ts, "engine": "codex", "kind": "tool", "text": lastAction])
                         }
+                    } else if pt == "custom_tool_call_output" || pt == "function_call_output" || pt == "reasoning" {
+                        taskDone = false
+                        turnOpen = true
                     } else if pt == "message" {
                         let role = p["role"] as? String ?? ""
                         if role == "user" {

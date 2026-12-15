@@ -186,7 +186,7 @@ func inferStatus(lastMs int64, explicit string) string {
 		return "waiting"
 	}
 	if explicit == "done" {
-		if age < 3 {
+		if age < 8 {
 			return "working"
 		}
 		if age < 180 {
@@ -762,6 +762,7 @@ func (c *Collector) collectAntigravity() engineResult {
 		pendingWait := false
 		agyDone := false
 		turnOpen := false
+		activeBgTasks := 0
 		sessTok := 0
 
 		for _, e := range entries {
@@ -797,19 +798,36 @@ func (c *Collector) collectAntigravity() engineResult {
 				pendingWait = false
 				agyDone = false
 				turnOpen = true
+				activeBgTasks = 0
 				if ct := cleanText(strVal(e["content"]), 36); ct != "" {
 					title = ct
 				}
+			case tp == "SYSTEM_MESSAGE":
+				sysTxt := strings.ToLower(strVal(e["content"]))
+				if strings.Contains(sysTxt, "stopped due to server restart") {
+					activeBgTasks = 0
+				} else if activeBgTasks > 0 {
+					activeBgTasks--
+				}
+				agyDone = false
+				turnOpen = true
 			case tp == "PLANNER_RESPONSE":
 				tcs, _ := e["tool_calls"].([]any)
 				hasAsk := false
+				bgCalls := 0
 				for _, tci := range tcs {
 					if tc, ok := tci.(map[string]any); ok {
 						nm := strings.ToLower(strVal(tc["name"]))
 						if strings.Contains(nm, "ask_question") || strings.Contains(nm, "request_feedback") {
 							hasAsk = true
 						}
+						if nm == "invoke_subagent" || nm == "run_workflow" || nm == "schedule" {
+							bgCalls++
+						}
 					}
+				}
+				if bgCalls > 0 {
+					activeBgTasks += bgCalls
 				}
 				if hasAsk {
 					pendingWait = true
@@ -822,8 +840,13 @@ func (c *Collector) collectAntigravity() engineResult {
 					turnOpen = true
 				} else if stUpper == "DONE" {
 					pendingWait = false
-					agyDone = true
-					turnOpen = false
+					if activeBgTasks > 0 {
+						agyDone = false
+						turnOpen = true
+					} else {
+						agyDone = true
+						turnOpen = false
+					}
 				} else {
 					turnOpen = true
 				}
@@ -841,7 +864,13 @@ func (c *Collector) collectAntigravity() engineResult {
 					res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "kind": "reply", "text": ct})
 				}
 			case tp == "GENERIC":
-				if stUpper == "DONE" {
+				gTxt := strings.ToLower(strVal(e["content"]))
+				if stUpper == "RUNNING" || strings.Contains(gTxt, "running as a background task") {
+					activeBgTasks++
+					agyDone = false
+					turnOpen = true
+					pendingWait = false
+				} else if stUpper == "DONE" {
 					pendingWait = false
 				} else if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
 					pendingWait = true
@@ -875,6 +904,8 @@ func (c *Collector) collectAntigravity() engineResult {
 		}
 		if pendingWait {
 			explicit = "waiting"
+		} else if activeBgTasks > 0 {
+			explicit = "working"
 		} else if agyDone {
 			explicit = "done"
 		} else if turnOpen || strings.ToUpper(strVal(entries[len(entries)-1]["status"])) == "RUNNING" {
@@ -963,6 +994,12 @@ func (c *Collector) collectCodex() engineResult {
 		base := strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
 		if strings.Contains(base, "_") {
 			isSubagent = true
+			if parentThreadId == "" {
+				prefix := strings.SplitN(base, "_", 2)[0]
+				if m := reUuid.FindStringSubmatch(prefix); len(m) > 1 {
+					parentThreadId = m[1]
+				}
+			}
 		}
 		threadId := base
 		if m := reUuid.FindStringSubmatch(base); len(m) > 1 {
@@ -1029,8 +1066,10 @@ func (c *Collector) collectCodex() engineResult {
 							res.rateLimit = rl
 						}
 					}
-				} else if pt == "task_started" {
-					pendingWait = false
+				} else if pt == "task_started" || pt == "item_completed" {
+					if pt == "task_started" {
+						pendingWait = false
+					}
 					taskDone = false
 					turnOpen = true
 				} else if pt == "task_complete" || pt == "turn_aborted" {
@@ -1042,6 +1081,20 @@ func (c *Collector) collectCodex() engineResult {
 					taskDone = false
 					turnOpen = true
 					lastAction = "⚠️ 等待你审批/确认操作"
+				}
+			case "world_state":
+				if st, ok := p["state"].(map[string]any); ok {
+					if cs, ok := st["command_sessions"].(map[string]any); ok {
+						if sessMap, ok := cs["sessions"].(map[string]any); ok {
+							for _, v := range sessMap {
+								if d, ok := v.(map[string]any); ok && strings.EqualFold(strVal(d["status"]), "running") {
+									taskDone = false
+									turnOpen = true
+									break
+								}
+							}
+						}
+					}
 				}
 			case "response_item":
 				if isSubagent {
@@ -1068,6 +1121,9 @@ func (c *Collector) collectCodex() engineResult {
 						lastAction = formatTool(nm, inp)
 						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "tool", "text": lastAction})
 					}
+				} else if pt == "custom_tool_call_output" || pt == "function_call_output" || pt == "reasoning" {
+					taskDone = false
+					turnOpen = true
 				} else if pt == "message" {
 					role := strVal(p["role"])
 					if role == "user" {
