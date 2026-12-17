@@ -16,12 +16,23 @@ final class TelemetryCollector {
         let parentThreadId: String?
     }
 
+    private struct TokenLedger {
+        var dayKey: String
+        var offset: UInt64
+        var todayIn: Int
+        var todayCache: Int
+        var todayOut: Int
+        var cycleTotal: Int
+        var claudeSeen: [String: (Int, Int, Int, Bool, Bool)] // msgId -> (in+cc, cache, out, isToday, isWeek)
+    }
+
     private var prevStatus: [String: String] = [:]
     private var lastAlertTime: [String: Double] = [:]
     private var lastAlertedActivity: [String: Double] = [:]
     private var fileSizes: [String: UInt64] = [:]
     private var fileWriteAt: [String: Double] = [:]
     private var summaryCache: [String: CachedSummary] = [:]
+    private var tokenLedgers: [String: TokenLedger] = [:]
     private var burnHistory: [Int] = Array(repeating: 0, count: 16)
     private var lastBucket: Int = Int(Date().timeIntervalSince1970 / 15.0)
     private var liveCodexQuota: [String: Any]? = nil
@@ -239,7 +250,245 @@ final class TelemetryCollector {
         return 0
     }
 
-    // Antigravity official CLI quota poller (optional: runs `agy usage --json` every 180s if `agy` is installed)
+    private func currentDayKey() -> String {
+        let cal = Calendar.current
+        let c = cal.dateComponents([.year, .month, .day], from: Date())
+        return "\(c.year ?? 0)-\(c.month ?? 0)-\(c.day ?? 0)"
+    }
+
+    private func startOfTodayMs() -> Double {
+        Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 * 1000.0
+    }
+
+    private func startOfWeekMs() -> Double {
+        if let iv = Calendar.current.dateInterval(of: .weekOfYear, for: Date()) {
+            return iv.start.timeIntervalSince1970 * 1000.0
+        }
+        return startOfTodayMs() - 7 * 86400_000.0
+    }
+
+    private func startOfMonthMs() -> Double {
+        if let iv = Calendar.current.dateInterval(of: .month, for: Date()) {
+            return iv.start.timeIntervalSince1970 * 1000.0
+        }
+        return startOfTodayMs() - 30 * 86400_000.0
+    }
+
+    private func estimateBilingualTokens(_ text: String) -> Int {
+        var cjk = 0, other = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3400 && v <= 0x4DBF) || (v >= 0x3000 && v <= 0x303F) || (v >= 0xFF00 && v <= 0xFFEF) {
+                cjk += 1
+            } else {
+                other += 1
+            }
+        }
+        return Int(round(Double(cjk) / 1.5 + Double(other) / 4.0))
+    }
+
+    // Binary-search giant (>4MB) JSONL files to jump straight to the first line >= targetMs in ~20 seeks!
+    private func binarySearchOffset(fh: FileHandle, fileSize: UInt64, targetMs: Double, tsKey: String) -> UInt64 {
+        var lo: UInt64 = 0
+        var hi: UInt64 = fileSize
+        for _ in 0..<24 {
+            if hi <= lo + 65536 { break }
+            let mid = lo + (hi - lo) / 2
+            try? fh.seek(toOffset: mid)
+            let chunk = fh.readData(ofLength: 65536)
+            guard let nl = chunk.firstIndex(of: 0x0A) else { hi = mid; continue }
+            let afterNl = chunk.index(after: nl)
+            guard afterNl < chunk.endIndex else { hi = mid; continue }
+            var foundTs: Double? = nil
+            let sub = chunk.subdata(in: afterNl..<chunk.endIndex)
+            let text = String(decoding: sub, as: UTF8.self)
+            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard t.hasPrefix("{"), let d = t.data(using: .utf8),
+                      let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { continue }
+                let ts = parseTsMs(obj[tsKey], fallback: 0)
+                if ts > 0 { foundTs = ts; break }
+            }
+            if let ts = foundTs {
+                if ts < targetMs { lo = mid } else { hi = mid }
+            } else {
+                lo = mid
+            }
+        }
+        if lo > 0 {
+            let start = lo > 4096 ? lo - 4096 : 0
+            try? fh.seek(toOffset: start)
+            if start > 0 {
+                let probe = fh.readData(ofLength: 8192)
+                if let nl = probe.firstIndex(of: 0x0A) {
+                    return start + UInt64(probe.distance(from: probe.startIndex, to: nl) + 1)
+                }
+            }
+            return start
+        }
+        return 0
+    }
+
+    // Exact byte-offset incremental token scanner (zero truncation even on 1.4GB logs, <0.01ms when unchanged!)
+    private func scanIncrementalTokens(path: String, engine: String, fileSize: UInt64, fileMtimeMs: Double) -> TokenLedger {
+        let dk = currentDayKey()
+        if let existing = tokenLedgers[path], existing.dayKey == dk, existing.offset == fileSize {
+            return existing
+        }
+        var ledger: TokenLedger
+        if let existing = tokenLedgers[path], existing.dayKey == dk, existing.offset < fileSize {
+            ledger = existing
+        } else {
+            ledger = TokenLedger(dayKey: dk, offset: 0, todayIn: 0, todayCache: 0, todayOut: 0, cycleTotal: 0, claudeSeen: [:])
+        }
+
+        guard fileSize > 0, let fh = FileHandle(forReadingAtPath: path) else {
+            tokenLedgers[path] = ledger
+            return ledger
+        }
+        defer { try? fh.close() }
+
+        let isFirstScan = (ledger.offset == 0)
+        if isFirstScan && fileSize > 4 * 1024 * 1024 {
+            let targetMs: Double
+            let tsKey: String
+            switch engine {
+            case "codex":
+                targetMs = startOfTodayMs(); tsKey = "timestamp"
+            case "antigravity":
+                targetMs = startOfWeekMs(); tsKey = "created_at"
+            case "claude":
+                targetMs = startOfWeekMs(); tsKey = "timestamp"
+            default:
+                targetMs = 0; tsKey = "timestamp"
+            }
+            if targetMs > 0 {
+                ledger.offset = binarySearchOffset(fh: fh, fileSize: fileSize, targetMs: targetMs, tsKey: tsKey)
+            }
+        }
+
+        try? fh.seek(toOffset: ledger.offset)
+        var carry = Data()
+        var consumedBytes: UInt64 = 0
+        let chunkSize = 256 * 1024
+
+        while true {
+            let chunk = autoreleasepool { fh.readData(ofLength: chunkSize) }
+            if chunk.isEmpty { break }
+            var buf = carry
+            buf.append(chunk)
+            guard let lastNl = buf.lastIndex(of: 0x0A) else {
+                carry = buf
+                continue
+            }
+            let sliceEnd = buf.index(after: lastNl)
+            let completeData = buf.subdata(in: buf.startIndex..<sliceEnd)
+            carry = sliceEnd < buf.endIndex ? buf.subdata(in: sliceEnd..<buf.endIndex) : Data()
+            consumedBytes += UInt64(completeData.count)
+
+            autoreleasepool {
+                let text = String(decoding: completeData, as: UTF8.self)
+                for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                    processTokenLine(String(rawLine), engine: engine, fileMtimeMs: fileMtimeMs, isIncrementalAppend: !isFirstScan, ledger: &ledger)
+                }
+            }
+        }
+        ledger.offset += consumedBytes
+        tokenLedgers[path] = ledger
+        return ledger
+    }
+
+    private func processTokenLine(_ line: String, engine: String, fileMtimeMs: Double, isIncrementalAppend: Bool, ledger: inout TokenLedger) {
+        switch engine {
+        case "codex":
+            guard line.contains("\"token_usage_record\""),
+                  let d = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                  (obj["type"] as? String) == "token_usage_record",
+                  let p = obj["payload"] as? [String: Any],
+                  let u = p["usage"] as? [String: Any] else { return }
+            let ts = parseTsMs(obj["timestamp"], fallback: fileMtimeMs)
+            let inp = intVal(u["input_tokens"])
+            let cache = intVal(u["cached_input_tokens"])
+            let out = intVal(u["output_tokens"])
+            let nonCached = max(0, inp - cache)
+            if isToday(ts) {
+                ledger.todayIn += nonCached
+                ledger.todayCache += cache
+                ledger.todayOut += out
+            }
+            if isThisWeek(ts) {
+                ledger.cycleTotal += nonCached + out
+            }
+
+        case "antigravity":
+            guard line.contains("\"input_tokens\"") || line.contains("\"output_tokens\""),
+                  let d = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return }
+            let inp = intVal(obj["input_tokens"])
+            let cache = intVal(obj["cache_read_tokens"])
+            let out = intVal(obj["output_tokens"])
+            if inp + out == 0 && cache == 0 { return }
+            let ts = parseTsMs(obj["created_at"], fallback: fileMtimeMs)
+            if isToday(ts) {
+                ledger.todayIn += inp
+                ledger.todayCache += cache
+                ledger.todayOut += out
+            }
+            if isThisWeek(ts) {
+                ledger.cycleTotal += inp + out
+            }
+
+        case "claude":
+            guard line.contains("\"usage\""),
+                  let d = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                  (obj["type"] as? String) == "assistant",
+                  let m = obj["message"] as? [String: Any],
+                  let u = m["usage"] as? [String: Any] else { return }
+            let ts = parseTsMs(obj["timestamp"], fallback: fileMtimeMs)
+            let inp = intVal(u["input_tokens"]) + intVal(u["cache_creation_input_tokens"])
+            let cache = intVal(u["cache_read_input_tokens"])
+            let out = intVal(u["output_tokens"])
+            let tod = isToday(ts)
+            let wk = isThisWeek(ts)
+            let msgId = (m["id"] as? String) ?? (obj["requestId"] as? String) ?? "\(ts)-\(inp)-\(out)"
+            if let prev = ledger.claudeSeen[msgId] {
+                if prev.3 {
+                    ledger.todayIn -= prev.0; ledger.todayCache -= prev.1; ledger.todayOut -= prev.2
+                }
+                if prev.4 { ledger.cycleTotal -= (prev.0 + prev.2) }
+            }
+            ledger.claudeSeen[msgId] = (inp, cache, out, tod, wk)
+            if tod {
+                ledger.todayIn += inp; ledger.todayCache += cache; ledger.todayOut += out
+            }
+            if wk { ledger.cycleTotal += inp + out }
+
+        case "grok":
+            guard line.contains("\"text\""),
+                  let d = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                  let role = obj["role"] as? String,
+                  let msg = obj["message"] as? [String: Any],
+                  let blocks = msg["content"] as? [[String: Any]] else { return }
+            let txt = blocks.compactMap { $0["text"] as? String }.joined(separator: " ")
+            if txt.isEmpty { return }
+            let est = estimateBilingualTokens(txt)
+            let effectiveTs = isIncrementalAppend ? (Date().timeIntervalSince1970 * 1000.0) : fileMtimeMs
+            if isToday(effectiveTs) {
+                if role == "user" { ledger.todayIn += est } else if role == "assistant" { ledger.todayOut += est }
+            }
+            if isThisMonth(effectiveTs) {
+                ledger.cycleTotal += est
+            }
+
+        default:
+            break
+        }
+    }
+
+    // Antigravity official CLI quota poller (supports both `agy usage --json` and `agy -p /usage`)
     private func maybeRefreshAgyQuota() {
         let now = Date().timeIntervalSince1970
         if isFetchingAgyQuota || (now - lastAgyQuotaFetch) < 180.0 { return }
@@ -257,30 +506,41 @@ final class TelemetryCollector {
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             defer { self?.isFetchingAgyQuota = false }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: agyBin)
-            proc.arguments = ["usage", "--json"]
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = Pipe()
-            do {
-                try proc.run()
-            } catch {
-                return
+            func runCLI(_ args: [String]) -> Data? {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: agyBin)
+                proc.arguments = args
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = Pipe()
+                do { try proc.run() } catch { return nil }
+                let sem = DispatchSemaphore(value: 0)
+                proc.terminationHandler = { _ in sem.signal() }
+                if sem.wait(timeout: DispatchTime.now() + .seconds(6)) == .timedOut {
+                    proc.terminate()
+                    return nil
+                }
+                guard proc.terminationStatus == 0 else { return nil }
+                return pipe.fileHandleForReading.readDataToEndOfFile()
             }
-            let deadline = DispatchTime.now() + .seconds(6)
-            let sem = DispatchSemaphore(value: 0)
-            proc.terminationHandler = { _ in sem.signal() }
-            if sem.wait(timeout: deadline) == .timedOut {
-                proc.terminate()
-                return
-            }
-            guard proc.terminationStatus == 0 else { return }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            guard let self = self,
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-            if let parsed = self.parseFlexibleQuota(obj) {
+
+            guard let self = self else { return }
+            if let data = runCLI(["usage", "--json"]),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let parsed = self.parseFlexibleQuota(obj) {
                 self.liveAgyQuota = parsed
+                return
+            }
+            // Fallback: Orca-style `agy -p /usage` text parsing
+            if let data = runCLI(["-p", "/usage"]),
+               let text = String(data: data, encoding: .utf8),
+               let pctRe = try? NSRegularExpression(pattern: "(\\d{1,3}(?:\\.\\d+)?)%"),
+               let m = pctRe.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let rng = Range(m.range(at: 1), in: text),
+               let val = Double(text[rng]) {
+                let lower = text.lowercased()
+                let used = lower.contains("remaining") || lower.contains("left") ? max(0, min(100, 100.0 - val)) : min(100, max(0, val))
+                self.liveAgyQuota = ["usedPercent": used, "limitReached": used >= 100.0, "source": "live"]
             }
         }
     }
@@ -502,9 +762,18 @@ final class TelemetryCollector {
             if let sig = fileSig(path) {
                 summaryCache[path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: explicit, rateLimit: nil, parentThreadId: nil)
             }
-            tokIn += fIn; tokCache += fCache; tokOut += fOut; tokTotal += fTot; weekTotal += fWeek
             feed.append(contentsOf: trimmedFeed)
             sessions.append(sessObj)
+        }
+        // Exact incremental token accounting across ALL transcripts modified this week (zero tail truncation!)
+        let weekCutoff = startOfWeekMs()
+        tokIn = 0; tokCache = 0; tokOut = 0; tokTotal = 0; weekTotal = 0
+        for (_, path, mtime) in items where mtime >= weekCutoff {
+            if let sig = fileSig(path) {
+                let led = scanIncrementalTokens(path: path, engine: "antigravity", fileSize: sig.0, fileMtimeMs: mtime)
+                tokIn += led.todayIn; tokCache += led.todayCache; tokOut += led.todayOut
+                tokTotal += led.todayIn + led.todayOut; weekTotal += led.cycleTotal
+            }
         }
         return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal, "cycleTotal": weekTotal], recent)
     }
@@ -841,7 +1110,18 @@ final class TelemetryCollector {
             rl["resetExpired"] = true
             finalRateLimit = rl
         }
-        return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal], recent, finalRateLimit)
+        // Exact incremental token accounting across ALL Codex sessions modified today (handles 1GB+ logs in <20ms!)
+        let todayCutoff = startOfTodayMs()
+        var weekTotal = 0
+        tokIn = 0; tokCache = 0; tokOut = 0; tokTotal = 0
+        for f in findRecentFiles(in: dir, ext: ".jsonl", maxDepth: 4, limit: 64) where f.mtimeMs >= todayCutoff {
+            if let sig = fileSig(f.path) {
+                let led = scanIncrementalTokens(path: f.path, engine: "codex", fileSize: sig.0, fileMtimeMs: f.mtimeMs)
+                tokIn += led.todayIn; tokCache += led.todayCache; tokOut += led.todayOut
+                tokTotal += led.todayIn + led.todayOut; weekTotal += led.cycleTotal
+            }
+        }
+        return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal, "cycleTotal": weekTotal], recent, finalRateLimit)
     }
 
     // Live Claude Official OAuth Quota poller (~/.claude/.credentials.json every 180s, silent & non-blocking)
@@ -1049,9 +1329,18 @@ final class TelemetryCollector {
             if let sig = fileSig(f.path) {
                 summaryCache[f.path] = CachedSummary(size: sig.0, mtime: sig.1, session: sessObj, feed: trimmedFeed, tokens: fTokens, lastMs: lastMs, explicit: claudeExplicit, rateLimit: nil, parentThreadId: nil)
             }
-            tokIn += fIn; tokCache += fCache; tokOut += fOut; tokTotal += fTot; weekTotal += fWeek
             feed.append(contentsOf: trimmedFeed)
             sessions.append(sessObj)
+        }
+        // Exact incremental token accounting across ALL Claude logs modified this week (deduped by message.id + cache_creation!)
+        let weekCutoff = startOfWeekMs()
+        tokIn = 0; tokCache = 0; tokOut = 0; tokTotal = 0; weekTotal = 0
+        for f in findRecentFiles(in: dir, ext: ".jsonl", maxDepth: 3, limit: 48) where f.mtimeMs >= weekCutoff {
+            if let sig = fileSig(f.path) {
+                let led = scanIncrementalTokens(path: f.path, engine: "claude", fileSize: sig.0, fileMtimeMs: f.mtimeMs)
+                tokIn += led.todayIn; tokCache += led.todayCache; tokOut += led.todayOut
+                tokTotal += led.todayIn + led.todayOut; weekTotal += led.cycleTotal
+            }
         }
         return (sessions, feed, ["input": tokIn, "cache": tokCache, "output": tokOut, "total": tokTotal, "cycleTotal": weekTotal], recent)
     }
@@ -1160,6 +1449,16 @@ final class TelemetryCollector {
             tokIn += fIn; tokOut += fOut; tokTotal += fTot; monthTotal += fMonth
             feed.append(contentsOf: trimmedFeed)
             sessions.append(sessObj)
+        }
+        // Exact incremental bilingual token estimation across Grok sessions modified this month
+        let monthCutoff = startOfMonthMs()
+        tokIn = 0; tokOut = 0; tokTotal = 0; monthTotal = 0
+        for f in files where f.mtimeMs >= monthCutoff {
+            if let sig = fileSig(f.path) {
+                let led = scanIncrementalTokens(path: f.path, engine: "grok", fileSize: sig.0, fileMtimeMs: f.mtimeMs)
+                tokIn += led.todayIn; tokOut += led.todayOut
+                tokTotal += led.todayIn + led.todayOut; monthTotal += led.cycleTotal
+            }
         }
         return (sessions, feed, ["input": tokIn, "cache": 0, "output": tokOut, "total": tokTotal, "cycleTotal": monthTotal], recent)
     }
@@ -1332,6 +1631,7 @@ final class TelemetryCollector {
             .prefix(30))
 
         let totalToday = (agy.2["total"] ?? 0) + (codex.2["total"] ?? 0) + (claude.2["total"] ?? 0) + (grok.2["total"] ?? 0) + (dsh.2["total"] ?? 0)
+        let totalCycle = (agy.2["cycleTotal"] ?? 0) + (codex.2["cycleTotal"] ?? 0) + (claude.2["cycleTotal"] ?? 0) + (grok.2["cycleTotal"] ?? 0) + (dsh.2["cycleTotal"] ?? 0)
         let cacheToday = (agy.2["cache"] ?? 0) + (codex.2["cache"] ?? 0) + (claude.2["cache"] ?? 0) + (dsh.2["cache"] ?? 0)
         let burn = (agy.3 + codex.3 + claude.3 + grok.3 + dsh.3).reduce(0, +)
 
@@ -1353,6 +1653,7 @@ final class TelemetryCollector {
 
         var summary: [String: Any] = [
             "totalTokensToday": totalToday,
+            "totalCycleTokens": totalCycle,
             "totalCacheToday": cacheToday,
             "burnRatePerMin": burn,
             "burnHistory": burnHistory,

@@ -448,6 +448,52 @@
     }
     .hero-pills { display: flex; align-items: center; gap: 4px; }
     .hero-label { font-size: 10.5px; font-weight: 700; color: var(--ink-3); }
+    .hero-scope-btn {
+      border: none;
+      background: transparent;
+      padding: 0;
+      font-size: 10.5px;
+      font-weight: 800;
+      color: var(--ink-3);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      transition: color 0.15s ease;
+    }
+    .hero-scope-btn:hover { color: var(--blue); }
+    .hero-scope-tag {
+      font-size: 9px;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: var(--pill-soft);
+      color: var(--blue);
+      font-weight: 700;
+    }
+    .warn-badge {
+      font-size: 9px;
+      font-weight: 800;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(245, 158, 11, 0.22);
+      color: var(--amber);
+      margin-left: 4px;
+    }
+    .warn-badge.crit {
+      background: rgba(255, 77, 79, 0.22);
+      color: var(--coral);
+    }
+    .eng-quota-tag {
+      font-size: 8.5px;
+      font-weight: 800;
+      padding: 0.5px 4px;
+      border-radius: 4px;
+      background: var(--pill-soft);
+      color: var(--ink-2);
+      margin-left: 3px;
+    }
+    .eng-quota-tag.warn { background: rgba(245, 158, 11, 0.22); color: var(--amber); }
+    .eng-quota-tag.crit { background: rgba(255, 77, 79, 0.22); color: var(--coral); }
     .hero-pill {
       font-family: "SF Mono", ui-monospace, Menlo, monospace;
       font-size: 10px;
@@ -1249,7 +1295,7 @@
 
       <div class="set-row">
         <div>
-          <div class="set-label">版本与自动更新 · <span id="verLabel">v1.0.8</span></div>
+          <div class="set-label">版本与自动更新 · <span id="verLabel">v1.1.0</span></div>
           <div id="updateStatus" class="set-desc">GitHub: Luca-su02/ai-cockpit</div>
         </div>
         <div class="choice-pills">
@@ -1319,13 +1365,16 @@
         </div>
 
         <div class="bento-col">
-          <!-- Hero Today Token + Sparkline -->
+          <!-- Hero Today / Cycle Token + Sparkline -->
           <div class="hero-tile">
             <div class="hero-top">
-              <span class="hero-label">今日新耗 TOKEN</span>
+              <button id="heroScopeBtn" class="hero-scope-btn" onclick="toggleHeroScope()" title="点击切换 今日新耗 / 本周累计">
+                <span id="heroScopeLabel">今日新耗</span>
+                <span id="heroScopeTag" class="hero-scope-tag">今日 ⇄</span>
+              </button>
               <div class="hero-pills">
                 <span id="costVal" class="hero-pill cost-pill" onclick="toggleCurrency()" title="点击切换人民币 / 美元（按官方 API 挂牌价估算）">≈ ¥0.00</span>
-                <span id="cacheVal" class="hero-pill">缓存 0</span>
+                <span id="cacheVal" class="hero-pill" title="Prompt Cache 命中率">缓存 0%</span>
               </div>
             </div>
             <div class="hero-val-row">
@@ -1338,7 +1387,7 @@
           <!-- Interactive Engine Quota / Usage Bar -->
           <div class="quota-tile">
             <div class="quota-top">
-              <span id="quotaTitle" class="hero-label">CODEX 官方周配额</span>
+              <span class="hero-label"><span id="quotaTitle">CODEX 官方周配额</span><span id="quotaWarn" class="warn-badge hidden">⚠️ 预警</span></span>
               <span id="quotaVal" class="quota-pct">--%</span>
             </div>
             <div class="quota-bar-track">
@@ -1431,12 +1480,14 @@
   </div>
 
   <script>
-    const APP_VERSION = '1.0.8';
+    const APP_VERSION = '1.1.0';
     const GITHUB_REPO = 'Luca-su02/ai-cockpit';
     let latestRelease = null;
     let state = null;
+    let heroScope = localStorage.getItem('ai_hud_scope') || 'today';
     let currencyMode = localStorage.getItem('ai_hud_currency') || 'CNY';
     let activeDetailSession = null;
+    const quotaWarnedAt = {};
     const USD_TO_CNY = 7.25;
     // Reference public API list rates ($ per 1M tokens: [input, cacheRead, output])
     const API_RATES = {
@@ -1455,6 +1506,24 @@
         usd += ((st.input || 0) * rates[0] + (st.cache || 0) * rates[1] + (st.output || 0) * rates[2]) / 1e6;
       }
       return usd;
+    }
+
+    function costBreakdownTooltip(engines) {
+      const lines = ['今日 API 挂牌价估算（点击切换 ¥ / $）：'];
+      for (const [k, rates] of Object.entries(API_RATES)) {
+        const st = engines?.[k];
+        if (!st || !(st.total || st.cache)) continue;
+        const u = ((st.input || 0) * rates[0] + (st.cache || 0) * rates[1] + (st.output || 0) * rates[2]) / 1e6;
+        const label = ENG_DEF[k]?.short || k;
+        lines.push(`${label}: ${fmtCost(u)} (${fmtNum(st.total || 0)})`);
+      }
+      return lines.join('\n');
+    }
+
+    function toggleHeroScope() {
+      heroScope = heroScope === 'today' ? 'cycle' : 'today';
+      localStorage.setItem('ai_hud_scope', heroScope);
+      if (state) render(state);
     }
 
     function fmtCost(usd) {
@@ -1530,8 +1599,14 @@
     }
     function fmtReset(ms) {
       if (!ms) return '周配额';
-      const h = Math.max(0, Math.round((ms - Date.now()) / 3600000));
-      return h >= 24 ? `${Math.round(h / 24)}天后重置` : `${h}h后重置`;
+      const diffMin = Math.max(0, Math.round((ms - Date.now()) / 60000));
+      if (diffMin < 60) return `${diffMin}m后重置`;
+      const h = Math.floor(diffMin / 60);
+      const m = diffMin % 60;
+      if (h < 24) return m > 0 ? `${h}h${m}m后重置` : `${h}h后重置`;
+      const d = Math.floor(h / 24);
+      const rh = h % 24;
+      return rh > 0 ? `${d}天${rh}h后重置` : `${d}天后重置`;
     }
     function statusZh(st) {
       return st === 'working' ? '运行中' : st === 'waiting' ? '等确认' : st === 'done' ? '已完成' : '待机';
@@ -1659,28 +1734,67 @@
     function renderEngineGrid(data) {
       const grid = document.getElementById('engGrid');
       const engStats = data?.summary?.engines || {};
+      const liveRLMap = {
+        codex: data?.summary?.codexRateLimit,
+        claude: data?.summary?.claudeRateLimit,
+        antigravity: data?.summary?.agyRateLimit
+      };
       const vals = visibleEngines.map((k) => engStats[k]?.total || 0);
       const maxE = Math.max(1, ...vals);
       grid.innerHTML = visibleEngines.map((k) => {
         const def = ENG_DEF[k];
         if (!def) return '';
         const t = engStats[k]?.total || 0;
-        const pct = Math.max(t ? 8 : 0, (t / maxE) * 100);
+        const rl = liveRLMap[k];
+        let pct = Math.max(t ? 8 : 0, (t / maxE) * 100);
+        let fillBg = def.color;
+        let quotaTag = '';
+        if (rl && typeof rl.usedPercent === 'number') {
+          const qp = Math.min(100, Math.max(0, Math.round(rl.usedPercent)));
+          pct = Math.max(qp > 0 ? 5 : 0, qp);
+          const warnCls = qp >= 95 ? 'crit' : qp >= 80 ? 'warn' : '';
+          if (qp >= 95) fillBg = 'var(--coral)';
+          else if (qp >= 80) fillBg = 'var(--amber)';
+          quotaTag = `<span class="eng-quota-tag ${warnCls}">${qp}%</span>`;
+        }
         const active = k === selectedEngine ? 'active' : '';
         return `
           <div class="eng-mini ${active}" data-eng="${k}" onclick="selectEngine('${k}')">
             <div class="eng-mini-top">
-              <span class="eng-name"><span class="eng-dot" style="background:${def.color}"></span>${def.short}</span>
+              <span class="eng-name"><span class="eng-dot" style="background:${def.color}"></span>${def.short}${quotaTag}</span>
               <span class="eng-val">${fmtNum(t)}</span>
             </div>
-            <div class="eng-track"><div class="eng-fill" style="width:${pct}%;background:${def.color}"></div></div>
+            <div class="eng-track"><div class="eng-fill" style="width:${pct}%;background:${fillBg}"></div></div>
           </div>
         `;
       }).join('');
     }
 
+    function checkQuotaWarnings(data) {
+      const liveRLMap = {
+        codex: data?.summary?.codexRateLimit,
+        claude: data?.summary?.claudeRateLimit,
+        antigravity: data?.summary?.agyRateLimit
+      };
+      const now = Date.now();
+      for (const [eng, rl] of Object.entries(liveRLMap)) {
+        if (!rl) continue;
+        const wk = typeof rl.usedPercent === 'number' ? rl.usedPercent : 0;
+        const sh = typeof rl.shortUsedPercent === 'number' ? rl.shortUsedPercent : 0;
+        const peak = Math.max(wk, sh);
+        if (peak >= 80 && (!quotaWarnedAt[eng] || now - quotaWarnedAt[eng] > 30 * 60 * 1000)) {
+          quotaWarnedAt[eng] = now;
+          const label = ENG_DEF[eng]?.short || eng;
+          const win = sh >= wk ? `${rl.shortWindowHours || 5}h窗口` : '周配额';
+          playChime('waiting');
+          showIsland(`⚠️ ${label} ${win}已达 ${Math.round(peak)}%，建议切换引擎`, 'waiting');
+        }
+      }
+    }
+
     function renderQuotaBar(data) {
       const titleEl = document.getElementById('quotaTitle');
+      const warnEl = document.getElementById('quotaWarn');
       const usedEl = document.getElementById('quotaUsed');
       const resetEl = document.getElementById('quotaReset');
       const valEl = document.getElementById('quotaVal');
@@ -1695,6 +1809,8 @@
       titleEl.textContent = meta.label;
       valEl.style.color = meta.color;
       fillEl.style.background = meta.grad;
+      warnEl.classList.add('hidden');
+      warnEl.classList.remove('crit');
 
       const liveRLMap = {
         codex: data.summary.codexRateLimit,
@@ -1705,25 +1821,36 @@
 
       if (rl && typeof rl.usedPercent === 'number') {
         const pct = Math.min(100, Math.max(0, Number(rl.usedPercent || 0)));
+        const shortPct = typeof rl.shortUsedPercent === 'number' ? Math.min(100, Math.max(0, Number(rl.shortUsedPercent || 0))) : 0;
+        const peak = Math.max(pct, shortPct);
         const st = engStats[selectedEngine] || { total: 0 };
-        const isFull = rl.limitReached || pct >= 100;
+        const isCrit = rl.limitReached || peak >= 95;
+        const isWarn = peak >= 80;
         const nameUpper = meta.short.toUpperCase();
         titleEl.textContent = rl.source === 'live' ? `${nameUpper} 实时周配额` : `${nameUpper} 官方周配额`;
         valEl.textContent = `${Math.round(pct)}%`;
-        if (isFull) {
+        if (isCrit) {
           valEl.style.color = 'var(--coral)';
           fillEl.style.background = 'linear-gradient(90deg,var(--amber),var(--coral))';
+          warnEl.textContent = '🔥 即将耗尽';
+          warnEl.classList.remove('hidden');
+          warnEl.classList.add('crit');
+        } else if (isWarn) {
+          valEl.style.color = 'var(--amber)';
+          fillEl.style.background = 'linear-gradient(90deg,#f59e0b,#ff7e5f)';
+          warnEl.textContent = '⚠️ ≥80% 预警';
+          warnEl.classList.remove('hidden');
         }
         fillEl.style.width = `${Math.max(3, pct)}%`;
         usedEl.textContent = `今日 ${fmtNum(st.total || 0)}`;
         resetEl.textContent = rl.resetExpired ? '周期已重置' : fmtReset(rl.resetsAt);
 
         if (typeof rl.shortUsedPercent === 'number') {
-          const sp = Math.min(100, Math.max(0, Number(rl.shortUsedPercent || 0)));
           subRow.classList.remove('hidden');
-          subLabel.textContent = `${rl.shortWindowHours || 5}h窗口 ${Math.round(sp)}%`;
-          subFill.style.width = `${Math.max(sp > 0 ? 4 : 0, sp)}%`;
-          subFill.style.background = sp >= 90 ? 'linear-gradient(90deg,var(--amber),var(--coral))' : meta.grad;
+          subLabel.textContent = `${rl.shortWindowHours || 5}h窗口 ${Math.round(shortPct)}%`;
+          subFill.style.width = `${Math.max(shortPct > 0 ? 4 : 0, shortPct)}%`;
+          subFill.style.background = shortPct >= 95 ? 'linear-gradient(90deg,var(--amber),var(--coral))'
+            : shortPct >= 80 ? 'linear-gradient(90deg,#f59e0b,#ff7e5f)' : meta.grad;
           subReset.textContent = rl.shortResetsAt ? fmtReset(rl.shortResetsAt) : '';
         } else {
           subRow.classList.add('hidden');
@@ -1737,6 +1864,18 @@
         const pct = Math.min(100, Math.round((used / capTokens) * 100));
         const resetMs = meta.cycle === 'month' ? data.summary.monthResetAt : data.summary.weekResetAt;
         valEl.textContent = `${pct}%`;
+        if (pct >= 95) {
+          valEl.style.color = 'var(--coral)';
+          fillEl.style.background = 'linear-gradient(90deg,var(--amber),var(--coral))';
+          warnEl.textContent = '🔥 超预算';
+          warnEl.classList.remove('hidden');
+          warnEl.classList.add('crit');
+        } else if (pct >= 80) {
+          valEl.style.color = 'var(--amber)';
+          fillEl.style.background = 'linear-gradient(90deg,#f59e0b,#ff7e5f)';
+          warnEl.textContent = '⚠️ ≥80%';
+          warnEl.classList.remove('hidden');
+        }
         usedEl.textContent = `已用 ${fmtNum(used)} / ${capM}M`;
         resetEl.textContent = fmtReset(resetMs);
         fillEl.style.width = `${Math.max(used > 0 ? 4 : 1, pct)}%`;
@@ -1961,14 +2100,27 @@
       document.getElementById('sysChip').textContent = `CPU ${data.system.cpuPct}% · MEM ${data.system.memPct}%`;
 
       const totalToday = data.summary.totalTokensToday || 0;
+      const totalCycle = data.summary.totalCycleTokens || totalToday;
       const cacheToday = data.summary.totalCacheToday || 0;
       const burn = data.summary.burnRatePerMin || 0;
       document.getElementById('burnChip').textContent = `${fmtNum(burn)} tok/m`;
       document.getElementById('pxBurnChip').textContent = `${fmtNum(burn)} tok/m`;
       document.getElementById('heroRate').textContent = `⚡ ${fmtNum(burn)}/m`;
-      document.getElementById('todayVal').textContent = fmtNum(totalToday);
-      document.getElementById('costVal').textContent = fmtCost(estimateCostUSD(data.summary.engines));
-      document.getElementById('cacheVal').textContent = `缓存 ${fmtNum(cacheToday)}`;
+
+      const isCycle = heroScope === 'cycle';
+      document.getElementById('heroScopeLabel').textContent = isCycle ? '本周累计' : '今日新耗';
+      document.getElementById('heroScopeTag').textContent = isCycle ? '本周 ⇄' : '今日 ⇄';
+      document.getElementById('todayVal').textContent = fmtNum(isCycle ? totalCycle : totalToday);
+
+      const costEl = document.getElementById('costVal');
+      costEl.textContent = fmtCost(estimateCostUSD(data.summary.engines));
+      costEl.title = costBreakdownTooltip(data.summary.engines);
+
+      const cacheHitPct = (cacheToday + totalToday) > 0 ? Math.round((cacheToday / (cacheToday + totalToday)) * 100) : 0;
+      const cacheEl = document.getElementById('cacheVal');
+      cacheEl.textContent = cacheToday > 0 ? `缓存 ${cacheHitPct}%` : '缓存 0%';
+      cacheEl.title = `今日缓存读取 ${fmtNum(cacheToday)} Token（命中率 ${cacheHitPct}%）`;
+
       document.getElementById('pxToday').textContent = fmtNum(totalToday);
 
       const rl = data.summary.codexRateLimit;
@@ -1976,6 +2128,7 @@
         document.getElementById('pxQuota').textContent = `${Math.round(Math.min(100, Math.max(0, rl.usedPercent)))}%`;
       }
       renderQuotaBar(data);
+      checkQuotaWarnings(data);
 
       const hist = data.summary.burnHistory || [];
       const maxH = Math.max(1000, ...hist);

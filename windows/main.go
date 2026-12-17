@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +35,7 @@ var (
 	reSpaces  = regexp.MustCompile(`\s+`)
 	reUuid    = regexp.MustCompile(`(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
 	reExecPfx = regexp.MustCompile(`(?i)^//\s*@exec:.*?\}\s*`)
+	rePct     = regexp.MustCompile(`(\d{1,3}(?:\.\d+)?)%`)
 )
 
 func readTail(path string, maxBytes int64) string {
@@ -291,6 +295,21 @@ type engineResult struct {
 	rateLimit map[string]any
 }
 
+type claudeMsgRec struct {
+	inp, cache, out int
+	isToday, isWeek bool
+}
+
+type tokenLedger struct {
+	dayKey     string
+	offset     int64
+	todayIn    int
+	todayCache int
+	todayOut   int
+	cycleTotal int
+	claudeSeen map[string]claudeMsgRec
+}
+
 type Collector struct {
 	home                string
 	prevStatus          map[string]string
@@ -298,6 +317,7 @@ type Collector struct {
 	lastAlertedActivity map[string]int64
 	fileSizes           map[string]int64
 	fileWriteAt         map[string]int64
+	tokenLedgers        map[string]*tokenLedger
 	burnHist            []int
 	lastBucket          int64
 	quotaMu             sync.RWMutex
@@ -481,18 +501,40 @@ func (c *Collector) maybeRefreshAgyQuota() {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, agyBin, "usage", "--json").Output()
-		if err != nil {
-			return
+		if out, err := exec.CommandContext(ctx, agyBin, "usage", "--json").Output(); err == nil {
+			var body map[string]any
+			if json.Unmarshal(out, &body) == nil {
+				if parsed := parseFlexibleQuota(body); parsed != nil {
+					c.quotaMu.Lock()
+					c.liveAgyQuota = parsed
+					c.quotaMu.Unlock()
+					return
+				}
+			}
 		}
-		var body map[string]any
-		if json.Unmarshal(out, &body) != nil {
-			return
-		}
-		if parsed := parseFlexibleQuota(body); parsed != nil {
-			c.quotaMu.Lock()
-			c.liveAgyQuota = parsed
-			c.quotaMu.Unlock()
+		// Fallback: Orca-style `agy -p /usage` text parsing
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel2()
+		if out2, err := exec.CommandContext(ctx2, agyBin, "-p", "/usage").Output(); err == nil {
+			txt := string(out2)
+			if m := rePct.FindStringSubmatch(txt); len(m) > 1 {
+				if val, err := strconv.ParseFloat(m[1], 64); err == nil {
+					lower := strings.ToLower(txt)
+					used := val
+					if strings.Contains(lower, "remaining") || strings.Contains(lower, "left") {
+						used = 100.0 - val
+					}
+					if used < 0 {
+						used = 0
+					}
+					if used > 100 {
+						used = 100
+					}
+					c.quotaMu.Lock()
+					c.liveAgyQuota = map[string]any{"usedPercent": used, "limitReached": used >= 100.0, "source": "live"}
+					c.quotaMu.Unlock()
+				}
+			}
 		}
 	}()
 }
@@ -703,6 +745,306 @@ func (c *Collector) maybeRefreshCodexQuota() {
 	}()
 }
 
+func currentDayKey() string {
+	return time.Now().Format("2006-01-02")
+}
+
+func startOfTodayMs() int64 {
+	now := time.Now()
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).UnixMilli()
+}
+
+func startOfWeekMs() int64 {
+	now := time.Now()
+	wd := int(now.Weekday())
+	if wd == 0 {
+		wd = 7
+	}
+	return time.Date(now.Year(), now.Month(), now.Day()-(wd-1), 0, 0, 0, 0, now.Location()).UnixMilli()
+}
+
+func startOfMonthMs() int64 {
+	now := time.Now()
+	return time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).UnixMilli()
+}
+
+func estimateBilingualTokens(text string) int {
+	cjk, other := 0, 0
+	for _, r := range text {
+		if (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3400 && r <= 0x4DBF) || (r >= 0x3000 && r <= 0x303F) || (r >= 0xFF00 && r <= 0xFFEF) {
+			cjk++
+		} else {
+			other++
+		}
+	}
+	return int(math.Round(float64(cjk)/1.5 + float64(other)/4.0))
+}
+
+func binarySearchOffset(f *os.File, fileSize, targetMs int64, tsKey string) int64 {
+	lo, hi := int64(0), fileSize
+	buf := make([]byte, 65536)
+	for i := 0; i < 24 && hi > lo+65536; i++ {
+		mid := lo + (hi-lo)/2
+		if _, err := f.Seek(mid, io.SeekStart); err != nil {
+			break
+		}
+		n, _ := f.Read(buf)
+		chunk := buf[:n]
+		nl := bytes.IndexByte(chunk, '\n')
+		if nl == -1 || nl+1 >= len(chunk) {
+			hi = mid
+			continue
+		}
+		var foundTs int64
+		for _, ln := range strings.Split(string(chunk[nl+1:]), "\n") {
+			t := strings.TrimSpace(ln)
+			if !strings.HasPrefix(t, "{") {
+				continue
+			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(t), &obj) != nil {
+				continue
+			}
+			if ts := parseTsMs(obj[tsKey], 0); ts > 0 {
+				foundTs = ts
+				break
+			}
+		}
+		if foundTs > 0 {
+			if foundTs < targetMs {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		} else {
+			lo = mid
+		}
+	}
+	if lo > 0 {
+		start := lo - 4096
+		if start < 0 {
+			start = 0
+		}
+		if start > 0 {
+			if _, err := f.Seek(start, io.SeekStart); err == nil {
+				probe := make([]byte, 8192)
+				n, _ := f.Read(probe)
+				if nl := bytes.IndexByte(probe[:n], '\n'); nl != -1 {
+					return start + int64(nl+1)
+				}
+			}
+		}
+		return start
+	}
+	return 0
+}
+
+func (c *Collector) scanIncrementalTokens(path, engine string, fileSize, fileMtimeMs int64) *tokenLedger {
+	dk := currentDayKey()
+	if ex, ok := c.tokenLedgers[path]; ok && ex.dayKey == dk && ex.offset == fileSize {
+		return ex
+	}
+	var led *tokenLedger
+	if ex, ok := c.tokenLedgers[path]; ok && ex.dayKey == dk && ex.offset < fileSize {
+		led = ex
+	} else {
+		led = &tokenLedger{dayKey: dk, claudeSeen: map[string]claudeMsgRec{}}
+		c.tokenLedgers[path] = led
+	}
+	if fileSize <= 0 {
+		return led
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return led
+	}
+	defer f.Close()
+
+	isFirst := led.offset == 0
+	if isFirst && fileSize > 4*1024*1024 {
+		var targetMs int64
+		tsKey := "timestamp"
+		switch engine {
+		case "codex":
+			targetMs = startOfTodayMs()
+		case "antigravity":
+			targetMs = startOfWeekMs()
+			tsKey = "created_at"
+		case "claude":
+			targetMs = startOfWeekMs()
+		}
+		if targetMs > 0 {
+			led.offset = binarySearchOffset(f, fileSize, targetMs, tsKey)
+		}
+	}
+	if _, err := f.Seek(led.offset, io.SeekStart); err != nil {
+		return led
+	}
+	chunk := make([]byte, 256*1024)
+	var carry []byte
+	var consumed int64
+	for {
+		n, err := f.Read(chunk)
+		if n > 0 {
+			buf := append(carry, chunk[:n]...)
+			lastNl := bytes.LastIndexByte(buf, '\n')
+			if lastNl == -1 {
+				carry = buf
+			} else {
+				complete := buf[:lastNl+1]
+				carry = append([]byte(nil), buf[lastNl+1:]...)
+				consumed += int64(len(complete))
+				for _, line := range strings.Split(string(complete), "\n") {
+					if line != "" {
+						processTokenLine(line, engine, fileMtimeMs, !isFirst, led)
+					}
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	led.offset += consumed
+	return led
+}
+
+func processTokenLine(line, engine string, fileMtimeMs int64, isAppend bool, led *tokenLedger) {
+	switch engine {
+	case "codex":
+		if !strings.Contains(line, `"token_usage_record"`) {
+			return
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil || strVal(obj["type"]) != "token_usage_record" {
+			return
+		}
+		p, _ := obj["payload"].(map[string]any)
+		u, _ := p["usage"].(map[string]any)
+		if u == nil {
+			return
+		}
+		ts := parseTsMs(obj["timestamp"], fileMtimeMs)
+		inp := intVal(u["input_tokens"])
+		cache := intVal(u["cached_input_tokens"])
+		out := intVal(u["output_tokens"])
+		nonCached := max(0, inp-cache)
+		if isToday(ts) {
+			led.todayIn += nonCached
+			led.todayCache += cache
+			led.todayOut += out
+		}
+		if isThisWeek(ts) {
+			led.cycleTotal += nonCached + out
+		}
+	case "antigravity":
+		if !strings.Contains(line, `"input_tokens"`) && !strings.Contains(line, `"output_tokens"`) {
+			return
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			return
+		}
+		inp := intVal(obj["input_tokens"])
+		cache := intVal(obj["cache_read_tokens"])
+		out := intVal(obj["output_tokens"])
+		if inp+out == 0 && cache == 0 {
+			return
+		}
+		ts := parseTsMs(obj["created_at"], fileMtimeMs)
+		if isToday(ts) {
+			led.todayIn += inp
+			led.todayCache += cache
+			led.todayOut += out
+		}
+		if isThisWeek(ts) {
+			led.cycleTotal += inp + out
+		}
+	case "claude":
+		if !strings.Contains(line, `"usage"`) {
+			return
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil || strVal(obj["type"]) != "assistant" {
+			return
+		}
+		m, _ := obj["message"].(map[string]any)
+		u, _ := m["usage"].(map[string]any)
+		if u == nil {
+			return
+		}
+		ts := parseTsMs(obj["timestamp"], fileMtimeMs)
+		inp := intVal(u["input_tokens"]) + intVal(u["cache_creation_input_tokens"])
+		cache := intVal(u["cache_read_input_tokens"])
+		out := intVal(u["output_tokens"])
+		tod, wk := isToday(ts), isThisWeek(ts)
+		mid := strVal(m["id"])
+		if mid == "" {
+			mid = strVal(obj["requestId"])
+		}
+		if mid == "" {
+			mid = fmt.Sprintf("%d-%d-%d", ts, inp, out)
+		}
+		if prev, ok := led.claudeSeen[mid]; ok {
+			if prev.isToday {
+				led.todayIn -= prev.inp
+				led.todayCache -= prev.cache
+				led.todayOut -= prev.out
+			}
+			if prev.isWeek {
+				led.cycleTotal -= (prev.inp + prev.out)
+			}
+		}
+		led.claudeSeen[mid] = claudeMsgRec{inp, cache, out, tod, wk}
+		if tod {
+			led.todayIn += inp
+			led.todayCache += cache
+			led.todayOut += out
+		}
+		if wk {
+			led.cycleTotal += inp + out
+		}
+	case "grok":
+		if !strings.Contains(line, `"text"`) {
+			return
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			return
+		}
+		role := strVal(obj["role"])
+		msg, _ := obj["message"].(map[string]any)
+		blocks, _ := msg["content"].([]any)
+		var sb strings.Builder
+		for _, bi := range blocks {
+			if b, ok := bi.(map[string]any); ok {
+				if t := strVal(b["text"]); t != "" {
+					sb.WriteString(t)
+					sb.WriteByte(' ')
+				}
+			}
+		}
+		if sb.Len() == 0 {
+			return
+		}
+		est := estimateBilingualTokens(sb.String())
+		effTs := fileMtimeMs
+		if isAppend {
+			effTs = time.Now().UnixMilli()
+		}
+		if isToday(effTs) {
+			if role == "user" {
+				led.todayIn += est
+			} else if role == "assistant" {
+				led.todayOut += est
+			}
+		}
+		if isThisMonth(effTs) {
+			led.cycleTotal += est
+		}
+	}
+}
+
 func newCollector() *Collector {
 	h, _ := os.UserHomeDir()
 	return &Collector{
@@ -712,6 +1054,7 @@ func newCollector() *Collector {
 		lastAlertedActivity: map[string]int64{},
 		fileSizes:           map[string]int64{},
 		fileWriteAt:         map[string]int64{},
+		tokenLedgers:        map[string]*tokenLedger{},
 		burnHist:            make([]int, 16),
 		lastBucket:          time.Now().Unix() / 15,
 	}
@@ -916,6 +1259,19 @@ func (c *Collector) collectAntigravity() engineResult {
 			"title": title, "model": model, "status": inferStatus(lastMs, explicit),
 			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
 		})
+	}
+	weekCutoff := startOfWeekMs()
+	res.tokens = map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0, "cycleTotal": 0}
+	for _, it := range items {
+		if it.mtimeMs >= weekCutoff {
+			sz := liveFileSize(it.path, 0)
+			led := c.scanIncrementalTokens(it.path, "antigravity", sz, it.mtimeMs)
+			res.tokens["input"] += led.todayIn
+			res.tokens["cache"] += led.todayCache
+			res.tokens["output"] += led.todayOut
+			res.tokens["total"] += led.todayIn + led.todayOut
+			res.tokens["cycleTotal"] += led.cycleTotal
+		}
 	}
 	return res
 }
@@ -1217,6 +1573,18 @@ func (c *Collector) collectCodex() engineResult {
 			res.rateLimit["resetExpired"] = true
 		}
 	}
+	todayCutoff := startOfTodayMs()
+	res.tokens = map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0, "cycleTotal": 0}
+	for _, f := range c.findRecentFiles(dir, ".jsonl", 4, 64, nil) {
+		if f.mtimeMs >= todayCutoff {
+			led := c.scanIncrementalTokens(f.path, "codex", f.size, f.mtimeMs)
+			res.tokens["input"] += led.todayIn
+			res.tokens["cache"] += led.todayCache
+			res.tokens["output"] += led.todayOut
+			res.tokens["total"] += led.todayIn + led.todayOut
+			res.tokens["cycleTotal"] += led.cycleTotal
+		}
+	}
 	return res
 }
 
@@ -1383,6 +1751,18 @@ func (c *Collector) collectClaude() engineResult {
 			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
 		})
 	}
+	weekCutoff := startOfWeekMs()
+	res.tokens = map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0, "cycleTotal": 0}
+	for _, f := range c.findRecentFiles(dir, ".jsonl", 3, 48, nil) {
+		if f.mtimeMs >= weekCutoff {
+			led := c.scanIncrementalTokens(f.path, "claude", f.size, f.mtimeMs)
+			res.tokens["input"] += led.todayIn
+			res.tokens["cache"] += led.todayCache
+			res.tokens["output"] += led.todayOut
+			res.tokens["total"] += led.todayIn + led.todayOut
+			res.tokens["cycleTotal"] += led.cycleTotal
+		}
+	}
 	return res
 }
 
@@ -1496,6 +1876,17 @@ func (c *Collector) collectGrok() engineResult {
 			"title": title, "model": "Grok", "status": inferStatus(lastMs, grokExplicit),
 			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
 		})
+	}
+	monthCutoff := startOfMonthMs()
+	res.tokens = map[string]int{"input": 0, "cache": 0, "output": 0, "total": 0, "cycleTotal": 0}
+	for _, f := range files {
+		if f.mtimeMs >= monthCutoff {
+			led := c.scanIncrementalTokens(f.path, "grok", f.size, f.mtimeMs)
+			res.tokens["input"] += led.todayIn
+			res.tokens["output"] += led.todayOut
+			res.tokens["total"] += led.todayIn + led.todayOut
+			res.tokens["cycleTotal"] += led.cycleTotal
+		}
 	}
 	return res
 }
@@ -1655,6 +2046,7 @@ func (c *Collector) buildSnapshot() []byte {
 	}
 
 	totalToday := agy.tokens["total"] + cdx.tokens["total"] + cld.tokens["total"] + grk.tokens["total"] + dsh.tokens["total"]
+	totalCycle := agy.tokens["cycleTotal"] + cdx.tokens["cycleTotal"] + cld.tokens["cycleTotal"] + grk.tokens["cycleTotal"] + dsh.tokens["cycleTotal"]
 	cacheToday := agy.tokens["cache"] + cdx.tokens["cache"] + cld.tokens["cache"] + dsh.tokens["cache"]
 	burn := 0
 	for _, v := range append(append(append(append(agy.recent, cdx.recent...), cld.recent...), grk.recent...), dsh.recent...) {
@@ -1692,6 +2084,7 @@ func (c *Collector) buildSnapshot() []byte {
 	cpuPct, memPct := getWinSystemMetrics()
 	summary := map[string]any{
 		"totalTokensToday": totalToday,
+		"totalCycleTokens": totalCycle,
 		"totalCacheToday":  cacheToday,
 		"burnRatePerMin":   burn,
 		"burnHistory":      c.burnHist,
