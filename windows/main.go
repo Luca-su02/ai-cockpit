@@ -36,6 +36,7 @@ var (
 	reUuid    = regexp.MustCompile(`(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
 	reExecPfx = regexp.MustCompile(`(?i)^//\s*@exec:.*?\}\s*`)
 	rePct     = regexp.MustCompile(`(\d{1,3}(?:\.\d+)?)%`)
+	reIsoTs   = regexp.MustCompile(`"(?:timestamp|created_at)"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))"`)
 )
 
 func readTail(path string, maxBytes int64) string {
@@ -782,33 +783,20 @@ func estimateBilingualTokens(text string) int {
 
 func binarySearchOffset(f *os.File, fileSize, targetMs int64, tsKey string) int64 {
 	lo, hi := int64(0), fileSize
-	buf := make([]byte, 65536)
-	for i := 0; i < 24 && hi > lo+65536; i++ {
+	buf := make([]byte, 256*1024)
+	for i := 0; i < 24 && hi > lo+int64(len(buf)); i++ {
 		mid := lo + (hi-lo)/2
 		if _, err := f.Seek(mid, io.SeekStart); err != nil {
 			break
 		}
 		n, _ := f.Read(buf)
-		chunk := buf[:n]
-		nl := bytes.IndexByte(chunk, '\n')
-		if nl == -1 || nl+1 >= len(chunk) {
+		if n == 0 {
 			hi = mid
 			continue
 		}
 		var foundTs int64
-		for _, ln := range strings.Split(string(chunk[nl+1:]), "\n") {
-			t := strings.TrimSpace(ln)
-			if !strings.HasPrefix(t, "{") {
-				continue
-			}
-			var obj map[string]any
-			if json.Unmarshal([]byte(t), &obj) != nil {
-				continue
-			}
-			if ts := parseTsMs(obj[tsKey], 0); ts > 0 {
-				foundTs = ts
-				break
-			}
+		if m := reIsoTs.FindSubmatch(buf[:n]); len(m) > 1 {
+			foundTs = parseTsMs(string(m[1]), 0)
 		}
 		if foundTs > 0 {
 			if foundTs < targetMs {
@@ -827,7 +815,7 @@ func binarySearchOffset(f *os.File, fileSize, targetMs int64, tsKey string) int6
 		}
 		if start > 0 {
 			if _, err := f.Seek(start, io.SeekStart); err == nil {
-				probe := make([]byte, 8192)
+				probe := make([]byte, 16384)
 				n, _ := f.Read(probe)
 				if nl := bytes.IndexByte(probe[:n], '\n'); nl != -1 {
 					return start + int64(nl+1)
@@ -889,13 +877,17 @@ func (c *Collector) scanIncrementalTokens(path, engine string, fileSize, fileMti
 			buf := append(carry, chunk[:n]...)
 			lastNl := bytes.LastIndexByte(buf, '\n')
 			if lastNl == -1 {
-				carry = buf
+				if len(buf) > 1024*1024 {
+					carry = nil
+				} else {
+					carry = buf
+				}
 			} else {
 				complete := buf[:lastNl+1]
 				carry = append([]byte(nil), buf[lastNl+1:]...)
 				consumed += int64(len(complete))
 				for _, line := range strings.Split(string(complete), "\n") {
-					if line != "" {
+					if line != "" && len(line) <= 512*1024 {
 						processTokenLine(line, engine, fileMtimeMs, !isFirst, led)
 					}
 				}
@@ -905,7 +897,7 @@ func (c *Collector) scanIncrementalTokens(path, engine string, fileSize, fileMti
 			break
 		}
 	}
-	led.offset += consumed
+	led.offset = fileSize
 	return led
 }
 

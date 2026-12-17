@@ -287,31 +287,34 @@ final class TelemetryCollector {
         return Int(round(Double(cjk) / 1.5 + Double(other) / 4.0))
     }
 
+    private static let isoTsRe = try? NSRegularExpression(pattern: "\"(?:timestamp|created_at)\"\\s*:\\s*\"(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2}))\"")
+
     // Binary-search giant (>4MB) JSONL files to jump straight to the first line >= targetMs in ~20 seeks!
+    // Uses direct regex timestamp extraction so even multi-MB single lines never break binary search.
     private func binarySearchOffset(fh: FileHandle, fileSize: UInt64, targetMs: Double, tsKey: String) -> UInt64 {
         var lo: UInt64 = 0
         var hi: UInt64 = fileSize
+        let probeLen = 256 * 1024
         for _ in 0..<24 {
-            if hi <= lo + 65536 { break }
+            if hi <= lo + UInt64(probeLen) { break }
             let mid = lo + (hi - lo) / 2
             try? fh.seek(toOffset: mid)
-            let chunk = fh.readData(ofLength: 65536)
-            guard let nl = chunk.firstIndex(of: 0x0A) else { hi = mid; continue }
-            let afterNl = chunk.index(after: nl)
-            guard afterNl < chunk.endIndex else { hi = mid; continue }
+            let chunk = autoreleasepool { fh.readData(ofLength: probeLen) }
+            if chunk.isEmpty { hi = mid; continue }
             var foundTs: Double? = nil
-            let sub = chunk.subdata(in: afterNl..<chunk.endIndex)
-            let text = String(decoding: sub, as: UTF8.self)
-            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard t.hasPrefix("{"), let d = t.data(using: .utf8),
-                      let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { continue }
-                let ts = parseTsMs(obj[tsKey], fallback: 0)
-                if ts > 0 { foundTs = ts; break }
+            autoreleasepool {
+                let text = String(decoding: chunk, as: UTF8.self)
+                if let re = Self.isoTsRe,
+                   let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                   let rng = Range(m.range(at: 1), in: text) {
+                    let ts = parseTsMs(String(text[rng]), fallback: 0)
+                    if ts > 0 { foundTs = ts }
+                }
             }
             if let ts = foundTs {
                 if ts < targetMs { lo = mid } else { hi = mid }
             } else {
+                // Probe landed inside a giant blob line; step forward
                 lo = mid
             }
         }
@@ -319,7 +322,7 @@ final class TelemetryCollector {
             let start = lo > 4096 ? lo - 4096 : 0
             try? fh.seek(toOffset: start)
             if start > 0 {
-                let probe = fh.readData(ofLength: 8192)
+                let probe = fh.readData(ofLength: 16384)
                 if let nl = probe.firstIndex(of: 0x0A) {
                     return start + UInt64(probe.distance(from: probe.startIndex, to: nl) + 1)
                 }
@@ -378,7 +381,13 @@ final class TelemetryCollector {
             var buf = carry
             buf.append(chunk)
             guard let lastNl = buf.lastIndex(of: 0x0A) else {
-                carry = buf
+                // Skip giant (>1MB) non-token blob lines without buffering them in RAM
+                if buf.count > 1024 * 1024 {
+                    consumedBytes += UInt64(buf.count)
+                    carry = Data()
+                } else {
+                    carry = buf
+                }
                 continue
             }
             let sliceEnd = buf.index(after: lastNl)
@@ -389,11 +398,12 @@ final class TelemetryCollector {
             autoreleasepool {
                 let text = String(decoding: completeData, as: UTF8.self)
                 for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                    if rawLine.count > 512 * 1024 { continue }
                     processTokenLine(String(rawLine), engine: engine, fileMtimeMs: fileMtimeMs, isIncrementalAppend: !isFirstScan, ledger: &ledger)
                 }
             }
         }
-        ledger.offset += consumedBytes
+        ledger.offset = fileSize
         tokenLedgers[path] = ledger
         return ledger
     }
