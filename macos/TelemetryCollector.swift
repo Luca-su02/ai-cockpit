@@ -250,6 +250,14 @@ final class TelemetryCollector {
         return 0
     }
 
+    private func projectFromPath(_ raw: String?) -> String {
+        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return "" }
+        while s.hasSuffix("/") || s.hasSuffix("\\") { s.removeLast() }
+        let base = (s as NSString).lastPathComponent
+        if base.isEmpty || base == "/" || base == "~" { return "" }
+        return cleanText(base, maxLen: 18)
+    }
+
     private func currentDayKey() -> String {
         let cal = Calendar.current
         let c = cal.dateComponents([.year, .month, .day], from: Date())
@@ -630,6 +638,8 @@ final class TelemetryCollector {
             var title = "Antigravity \(String(id.prefix(6)))"
             var model = "Gemini"
             var lastMs = mtime
+            var turnStartedAt = mtime
+            var project = ""
             var lastAction = "就绪"
             var explicit: String? = nil
             var pendingWait = false
@@ -639,11 +649,13 @@ final class TelemetryCollector {
             var sessTok = 0
             var fIn = 0, fCache = 0, fOut = 0, fTot = 0, fWeek = 0
             var fFeed: [[String: Any]] = []
+            let agySid = "agy-\(id)"
 
             for e in entries {
                 let ts = parseTsMs(e["created_at"], fallback: mtime)
                 if ts > lastMs { lastMs = ts }
                 if let m = e["model"] as? String, !m.isEmpty { model = m }
+                if project.isEmpty, let cwd = e["cwd"] as? String { project = projectFromPath(cwd) }
 
                 let inp = intVal(e["input_tokens"])
                 let cache = intVal(e["cache_read_tokens"])
@@ -663,6 +675,7 @@ final class TelemetryCollector {
                     pendingWait = false
                     agyDone = false
                     turnOpen = true
+                    turnStartedAt = ts
                     activeBgTasks = 0
                     let c = cleanText(e["content"] as? String, maxLen: 36)
                     if !c.isEmpty { title = c }
@@ -692,6 +705,7 @@ final class TelemetryCollector {
                         agyDone = false
                         turnOpen = true
                         lastAction = "⚠️ 等待你的选择/确认"
+                        fFeed.append(["ts": ts, "engine": "antigravity", "sessionId": agySid, "kind": "warn", "text": lastAction])
                     } else if !tcs.isEmpty {
                         pendingWait = false
                         agyDone = false
@@ -708,10 +722,10 @@ final class TelemetryCollector {
                     } else {
                         turnOpen = true
                     }
-                    let resp = cleanText((e["response"] as? String) ?? (e["content"] as? String) ?? (e["thinking"] as? String), maxLen: 96)
+                    let resp = cleanText((e["response"] as? String) ?? (e["content"] as? String) ?? (e["thinking"] as? String), maxLen: 160)
                     if !resp.isEmpty {
                         if !pendingWait { lastAction = resp }
-                        fFeed.append(["ts": ts, "engine": "antigravity", "kind": e["response"] != nil ? "reply" : "think", "text": resp])
+                        fFeed.append(["ts": ts, "engine": "antigravity", "sessionId": agySid, "kind": e["response"] != nil ? "reply" : "think", "text": resp])
                     }
                 } else if type == "GENERIC" {
                     let gTxt = (e["content"] as? String ?? "").lowercased()
@@ -726,6 +740,7 @@ final class TelemetryCollector {
                         pendingWait = true
                         turnOpen = true
                         lastAction = "⚠️ 等待你的确认"
+                        fFeed.append(["ts": ts, "engine": "antigravity", "sessionId": agySid, "kind": "warn", "text": lastAction])
                     }
                 } else if type == "RUN_COMMAND" || type == "COMMAND_STATUS" {
                     agyDone = false
@@ -733,12 +748,13 @@ final class TelemetryCollector {
                     if stUpper == "WAITING" || stUpper == "PENDING_APPROVAL" {
                         pendingWait = true
                         lastAction = "⚠️ 等待你批准终端命令"
+                        fFeed.append(["ts": ts, "engine": "antigravity", "sessionId": agySid, "kind": "warn", "text": lastAction])
                     } else {
                         pendingWait = false
-                        let txt = cleanText((e["command"] as? String) ?? (e["content"] as? String), maxLen: 90)
+                        let txt = cleanText((e["command"] as? String) ?? (e["content"] as? String), maxLen: 140)
                         if !txt.isEmpty {
                             lastAction = "⌘ \(txt)"
-                            fFeed.append(["ts": ts, "engine": "antigravity", "kind": "tool", "text": lastAction])
+                            fFeed.append(["ts": ts, "engine": "antigravity", "sessionId": agySid, "kind": "tool", "text": lastAction])
                         }
                     }
                 } else if type.uppercased().contains("ASK") {
@@ -756,15 +772,17 @@ final class TelemetryCollector {
                 explicit = "working"
             }
 
-            let trimmedFeed = Array(fFeed.suffix(8))
+            let trimmedFeed = Array(fFeed.suffix(16))
             let sessObj: [String: Any] = [
-                "id": "agy-\(id)",
+                "id": agySid,
                 "engine": "antigravity",
                 "engineLabel": "Antigravity",
                 "title": title,
+                "project": project,
                 "model": model,
                 "status": inferStatus(lastMs, explicit: explicit),
                 "lastActivityAt": lastMs,
+                "turnStartedAt": turnStartedAt,
                 "tokens": sessTok,
                 "lastAction": lastAction
             ]
@@ -906,9 +924,11 @@ final class TelemetryCollector {
 
             var isSubagent = false
             var parentThreadId: String? = nil
+            var project = ""
             if let meta = readFirstLine(f.path),
                (meta["type"] as? String) == "session_meta",
                let mp = meta["payload"] as? [String: Any] {
+                if let cwd = mp["cwd"] as? String { project = projectFromPath(cwd) }
                 if let pt = mp["parent_thread_id"] as? String, !pt.isEmpty {
                     isSubagent = true
                     parentThreadId = pt
@@ -941,6 +961,7 @@ final class TelemetryCollector {
             }
             var model = "Codex"
             var lastMs: Double = 0
+            var turnStartedAt: Double = 0
             var lastAction = "运行中"
             var sessTok = 0
             var fIn = 0, fCache = 0, fOut = 0, fTot = 0
@@ -949,6 +970,7 @@ final class TelemetryCollector {
             var pendingWait = false
             var taskDone = false
             var turnOpen = false
+            let codexSid = "codex-\(threadId)"
 
             for e in entries {
                 let ts = parseTsMs(e["timestamp"], fallback: f.mtimeMs)
@@ -988,7 +1010,7 @@ final class TelemetryCollector {
                             if ts >= rlTs { rlTs = ts; rateLimit = rlObj }
                         }
                     } else if pt == "task_started" || pt == "item_completed" {
-                        if pt == "task_started" { pendingWait = false }
+                        if pt == "task_started" { pendingWait = false; turnStartedAt = ts }
                         taskDone = false
                         turnOpen = true
                     } else if pt == "task_complete" || pt == "turn_aborted" {
@@ -1000,6 +1022,7 @@ final class TelemetryCollector {
                         taskDone = false
                         turnOpen = true
                         lastAction = "⚠️ 等待你审批/确认操作"
+                        fFeed.append(["ts": ts, "engine": "codex", "sessionId": codexSid, "kind": "warn", "text": lastAction])
                     }
                 } else if type == "world_state" {
                     if let st = p["state"] as? [String: Any],
@@ -1024,13 +1047,13 @@ final class TelemetryCollector {
                         if lowerName.contains("user_input") || lowerName.contains("ask_user") {
                             pendingWait = true
                             lastAction = "⚠️ 等待你选择/确认"
-                            fFeed.append(["ts": ts, "engine": "codex", "kind": "tool", "text": lastAction])
+                            fFeed.append(["ts": ts, "engine": "codex", "sessionId": codexSid, "kind": "warn", "text": lastAction])
                         } else if lowerName == "sleep" || lowerName == "wait" {
                             // Keep pendingWait intact while Codex sleeps waiting for user answer
                         } else {
                             pendingWait = false
                             lastAction = formatTool(name, p["input"] ?? p["arguments"])
-                            fFeed.append(["ts": ts, "engine": "codex", "kind": "tool", "text": lastAction])
+                            fFeed.append(["ts": ts, "engine": "codex", "sessionId": codexSid, "kind": "tool", "text": lastAction])
                         }
                     } else if pt == "custom_tool_call_output" || pt == "function_call_output" || pt == "reasoning" {
                         taskDone = false
@@ -1041,12 +1064,13 @@ final class TelemetryCollector {
                             pendingWait = false
                             taskDone = false
                             turnOpen = true
+                            if turnStartedAt == 0 { turnStartedAt = ts }
                         } else if role == "assistant", let arr = p["content"] as? [[String: Any]] {
                             let joined = arr.compactMap { $0["text"] as? String }.joined(separator: " ")
-                            let cleaned = cleanText(joined, maxLen: 96)
+                            let cleaned = cleanText(joined, maxLen: 160)
                             if !cleaned.isEmpty {
                                 if !pendingWait { lastAction = cleaned }
-                                fFeed.append(["ts": ts, "engine": "codex", "kind": "reply", "text": cleaned])
+                                fFeed.append(["ts": ts, "engine": "codex", "sessionId": codexSid, "kind": "reply", "text": cleaned])
                             }
                         }
                     }
@@ -1070,7 +1094,8 @@ final class TelemetryCollector {
                 }
             }
 
-            let trimmedFeed = Array(fFeed.suffix(8))
+            if turnStartedAt == 0 { turnStartedAt = lastMs }
+            let trimmedFeed = Array(fFeed.suffix(16))
             let fTokens = ["input": fIn, "cache": fCache, "output": fOut, "total": fTot]
             var sessObj: [String: Any]? = nil
             if !isSubagent, let indexedTitle = titleMap[threadId], !indexedTitle.isEmpty {
@@ -1079,9 +1104,11 @@ final class TelemetryCollector {
                     "engine": "codex",
                     "engineLabel": "Codex",
                     "title": cleanText(indexedTitle, maxLen: 36),
+                    "project": project,
                     "model": model,
                     "status": inferStatus(lastMs, explicit: codexExplicit),
                     "lastActivityAt": lastMs,
+                    "turnStartedAt": turnStartedAt,
                     "tokens": sessTok,
                     "lastAction": lastAction
                 ]
@@ -1224,6 +1251,9 @@ final class TelemetryCollector {
             let id = ((f.path as NSString).lastPathComponent as NSString).deletingPathExtension
             var title = "Claude \(String(id.prefix(6)))"
             var model = "Claude"
+            let claudeSid = "claude-\(id)"
+            var project = ""
+            var turnStartedAt = f.mtimeMs
             var lastMs = f.mtimeMs
             var lastAction = "就绪"
             var sessTok = 0
@@ -1237,6 +1267,7 @@ final class TelemetryCollector {
             for e in entries {
                 let ts = parseTsMs(e["timestamp"], fallback: f.mtimeMs)
                 if ts > lastMs { lastMs = ts }
+                if project.isEmpty, let cwd = e["cwd"] as? String { project = projectFromPath(cwd) }
                 let type = e["type"] as? String ?? ""
 
                 if type == "user", let msg = e["message"] as? [String: Any] {
@@ -1244,6 +1275,7 @@ final class TelemetryCollector {
                     pendingTool = false
                     pendingSubagent = false
                     claudeDone = false
+                    turnStartedAt = ts
                     var raw = ""
                     if let s = msg["content"] as? String { raw = s }
                     else if let arr = msg["content"] as? [[String: Any]] {
@@ -1280,12 +1312,12 @@ final class TelemetryCollector {
                             if nm.contains("ask") || nm.contains("question") { hasAsk = true }
                             if nm == "task" || nm == "agent" || nm.contains("subagent") { hasSub = true }
                             lastAction = formatTool(b["name"] as? String ?? "tool", b["input"])
-                            fFeed.append(["ts": ts, "engine": "claude", "kind": "tool", "text": lastAction])
+                            fFeed.append(["ts": ts, "engine": "claude", "sessionId": claudeSid, "kind": "tool", "text": lastAction])
                         } else if bt == "text", let txt = b["text"] as? String {
-                            let c = cleanText(txt, maxLen: 96)
+                            let c = cleanText(txt, maxLen: 160)
                             if !c.isEmpty {
                                 lastAction = c
-                                fFeed.append(["ts": ts, "engine": "claude", "kind": "reply", "text": c])
+                                fFeed.append(["ts": ts, "engine": "claude", "sessionId": claudeSid, "kind": "reply", "text": c])
                             }
                         }
                     }
@@ -1329,11 +1361,11 @@ final class TelemetryCollector {
                 }
             }
 
-            let trimmedFeed = Array(fFeed.suffix(8))
+            let trimmedFeed = Array(fFeed.suffix(16))
             let sessObj: [String: Any] = [
-                "id": "claude-\(id)", "engine": "claude", "engineLabel": "Claude",
-                "title": title, "model": model, "status": inferStatus(lastMs, explicit: claudeExplicit),
-                "lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction
+                "id": claudeSid, "engine": "claude", "engineLabel": "Claude",
+                "title": title, "project": project, "model": model, "status": inferStatus(lastMs, explicit: claudeExplicit),
+                "lastActivityAt": lastMs, "turnStartedAt": turnStartedAt, "tokens": sessTok, "lastAction": lastAction
             ]
             let fTokens = ["input": fIn, "cache": fCache, "output": fOut, "total": fTot, "cycleTotal": fWeek]
             if let sig = fileSig(f.path) {
@@ -1382,6 +1414,9 @@ final class TelemetryCollector {
             let id = ((f.path as NSString).lastPathComponent as NSString).deletingPathExtension
             var title = "Grok \(String(id.prefix(6)))"
             let lastMs = f.mtimeMs
+            let grokSid = "grok-\(id)"
+            let projDir = (((f.path as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+            let grokProj = projectFromPath((projDir as NSString).lastPathComponent.replacingOccurrences(of: "-", with: "/"))
             var lastAction = "就绪"
             var sessTok = 0
             var fIn = 0, fOut = 0, fTot = 0, fMonth = 0
@@ -1404,12 +1439,12 @@ final class TelemetryCollector {
                         let bt = b["type"] as? String ?? ""
                         if bt == "tool_use" {
                             lastAction = formatTool(b["name"] as? String ?? "tool", b["input"])
-                            fFeed.append(["ts": lastMs, "engine": "grok", "kind": "tool", "text": lastAction])
+                            fFeed.append(["ts": lastMs, "engine": "grok", "sessionId": grokSid, "kind": "tool", "text": lastAction])
                         } else if bt == "text", let txt = b["text"] as? String {
-                            let c = cleanText(txt, maxLen: 96)
+                            let c = cleanText(txt, maxLen: 160)
                             if !c.isEmpty {
                                 lastAction = c
-                                fFeed.append(["ts": lastMs, "engine": "grok", "kind": "reply", "text": c])
+                                fFeed.append(["ts": lastMs, "engine": "grok", "sessionId": grokSid, "kind": "reply", "text": c])
                             }
                             let est = txt.count / 3
                             sessTok += est
@@ -1446,11 +1481,11 @@ final class TelemetryCollector {
                 }
             }
 
-            let trimmedFeed = Array(fFeed.suffix(8))
+            let trimmedFeed = Array(fFeed.suffix(16))
             let sessObj: [String: Any] = [
-                "id": "grok-\(id)", "engine": "grok", "engineLabel": "Grok Build",
-                "title": title, "model": "Grok", "status": inferStatus(lastMs, explicit: grokExplicit),
-                "lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction
+                "id": grokSid, "engine": "grok", "engineLabel": "Grok Build",
+                "title": title, "project": grokProj, "model": "Grok", "status": inferStatus(lastMs, explicit: grokExplicit),
+                "lastActivityAt": lastMs, "turnStartedAt": lastMs, "tokens": sessTok, "lastAction": lastAction
             ]
             let fTokens = ["input": fIn, "cache": 0, "output": fOut, "total": fTot, "cycleTotal": fMonth]
             if let sig = fileSig(f.path) {
@@ -1532,15 +1567,19 @@ final class TelemetryCollector {
             let steps = intVal(stats?["steps"])
             let lastAction = !activeQs.isEmpty ? "⚠️ 等待你的确认/回答" : (turnOpen ? "执行中 · 第 \(max(1, turns)) 轮" : "已完成 · 共 \(turns) 轮 / \(steps) 步")
 
-            feed.append(["ts": lastMs, "engine": "deepseek", "kind": "reply", "text": "\(title) · \(lastAction)"])
+            let dshSid = "dsh-\(id)"
+            let dshKind = !activeQs.isEmpty ? "warn" : "reply"
+            feed.append(["ts": lastMs, "engine": "deepseek", "sessionId": dshSid, "kind": dshKind, "text": "\(title) · \(lastAction)"])
             sessions.append([
-                "id": "dsh-\(id)",
+                "id": dshSid,
                 "engine": "deepseek",
                 "engineLabel": "DeepSeek",
                 "title": title,
+                "project": "",
                 "model": model,
                 "status": inferStatus(lastMs, explicit: explicit),
                 "lastActivityAt": lastMs,
+                "turnStartedAt": lastMs,
                 "tokens": sessTok,
                 "lastAction": lastAction
             ])
@@ -1638,7 +1677,7 @@ final class TelemetryCollector {
 
         let allFeed = Array((agy.1 + codex.1 + claude.1 + grok.1 + dsh.1)
             .sorted { ($0["ts"] as? Double ?? 0) > ($1["ts"] as? Double ?? 0) }
-            .prefix(30))
+            .prefix(80))
 
         let totalToday = (agy.2["total"] ?? 0) + (codex.2["total"] ?? 0) + (claude.2["total"] ?? 0) + (grok.2["total"] ?? 0) + (dsh.2["total"] ?? 0)
         let totalCycle = (agy.2["cycleTotal"] ?? 0) + (codex.2["cycleTotal"] ?? 0) + (claude.2["cycleTotal"] ?? 0) + (grok.2["cycleTotal"] ?? 0) + (dsh.2["cycleTotal"] ?? 0)

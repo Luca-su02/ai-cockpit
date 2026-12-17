@@ -775,6 +775,50 @@
       border-color: var(--blue);
       transform: translateY(-1px);
     }
+    .sess-card.is-focused {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 1.5px var(--blue), 0 6px 18px -6px rgba(0, 122, 255, 0.35);
+    }
+    .sess-card.is-waiting {
+      border-color: rgba(245, 158, 11, 0.55);
+      box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.28);
+    }
+    .sess-card.is-stale {
+      opacity: 0.62;
+    }
+    .sess-card.is-stale:hover {
+      opacity: 1;
+    }
+    .proj-tag {
+      font-size: 9px;
+      font-weight: 700;
+      padding: 0.5px 5px;
+      border-radius: 5px;
+      background: rgba(88, 86, 214, 0.14);
+      color: var(--indigo);
+      max-width: 92px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    body.theme-cyber .proj-tag {
+      background: rgba(0, 240, 255, 0.14);
+      color: var(--blue);
+    }
+    .timer-tag {
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 9.5px;
+      font-weight: 700;
+      color: var(--blue);
+    }
+    .sess-title-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
     .sess-right {
       display: flex;
       align-items: center;
@@ -958,17 +1002,94 @@
     .feed-row {
       flex-shrink: 0;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 7px;
       padding: 6.5px 9px;
       border-radius: 10px;
       background: var(--glass-lo);
       border: 0.5px solid transparent;
+      border-left: 2.5px solid transparent;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
     }
+    .feed-row:hover { background: var(--glass-hi); }
+    .feed-row.k-tool { border-left-color: var(--blue); }
+    .feed-row.k-reply { border-left-color: var(--green); }
+    .feed-row.k-warn { border-left-color: var(--amber); background: rgba(245, 158, 11, 0.10); }
     .feed-row:first-child {
       background: var(--glass-hi);
       border-color: var(--rim);
     }
+    .feed-row.k-tool:first-child { border-left-color: var(--blue); }
+    .feed-row.k-reply:first-child { border-left-color: var(--green); }
+    .feed-row.k-warn:first-child { border-left-color: var(--amber); }
+
+    .feed-focus-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 9px;
+      margin-bottom: 6px;
+      border-radius: 9px;
+      background: rgba(0, 122, 255, 0.13);
+      border: 1px solid rgba(0, 122, 255, 0.30);
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--blue);
+      flex-shrink: 0;
+    }
+    .feed-focus-bar button {
+      border: none;
+      background: var(--blue);
+      color: #fff;
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1.5px 7px;
+      border-radius: 999px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    body.theme-cyber .feed-focus-bar button { color: #03060e; }
+    .pause-pill {
+      font-size: 9px;
+      font-weight: 800;
+      padding: 1.5px 6px;
+      border-radius: 999px;
+      background: rgba(245, 158, 11, 0.22);
+      color: var(--amber);
+    }
+
+    /* Persistent Attention Capsule (stays visible while waiting > 0) */
+    .attn-island {
+      position: fixed;
+      top: 44px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-10px);
+      z-index: 85;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(245, 158, 11, 0.94);
+      color: #1a1200;
+      font-size: 11.5px;
+      font-weight: 800;
+      box-shadow: 0 10px 28px rgba(245, 158, 11, 0.42);
+      cursor: pointer;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.22s ease, transform 0.22s ease;
+    }
+    .attn-island.show {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateX(-50%) translateY(0);
+    }
+    .attn-island:hover { filter: brightness(1.06); }
+    .desk-pill { cursor: pointer; transition: transform 0.14s ease, border-color 0.16s ease; }
+    .desk-pill:hover { transform: translateY(-2px); border-color: var(--blue); }
 
     .feed-tag {
       font-size: 9px;
@@ -1002,6 +1123,12 @@
       flex: 1;
       min-width: 0;
     }
+    .feed-row.expanded .feed-msg {
+      white-space: normal;
+      overflow: visible;
+      word-break: break-word;
+      line-height: 1.4;
+    }
 
     /* Skin 2: Pixel Studio */
     .pixel-stage-box {
@@ -1012,7 +1139,7 @@
       position: relative;
       border: 1px solid var(--rim);
     }
-    #pixelCanvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+    #pixelCanvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; cursor: pointer; }
 
     .desk-badges {
       position: absolute;
@@ -1295,7 +1422,7 @@
 
       <div class="set-row">
         <div>
-          <div class="set-label">版本与自动更新 · <span id="verLabel">v1.1.0</span></div>
+          <div class="set-label">版本与自动更新 · <span id="verLabel">v1.2.0</span></div>
           <div id="updateStatus" class="set-desc">GitHub: Luca-su02/ai-cockpit</div>
         </div>
         <div class="choice-pills">
@@ -1333,6 +1460,12 @@
     </div>
   </div>
 
+  <!-- Persistent Attention Capsule -->
+  <div id="attnIsland" class="attn-island" onclick="focusWaitingEngine()">
+    <span>⚠️</span>
+    <span id="attnText">有任务等待确认 · 点击直达 ↗</span>
+  </div>
+
   <div class="shell">
     <header class="topbar">
       <div class="pill-group">
@@ -1350,6 +1483,7 @@
       </div>
 
       <div class="pill-group">
+        <button id="btnMute" class="ctrl-btn" onclick="setSound(!soundEnabled)" title="一键静音 / 恢复提示音">🔔</button>
         <button id="btnThemeCycle" class="ctrl-btn" onclick="cycleTheme()">🎨 浅色</button>
         <button id="btnSettings" class="ctrl-btn" onclick="openSettings()">⚙️ 设置<span id="updDot" class="dot working hidden" style="width:6px;height:6px;margin-left:2px;"></span></button>
       </div>
@@ -1425,7 +1559,7 @@
           <canvas id="waveCanvas"></canvas>
           <div class="wave-hud">
             <span id="waveTag" class="wave-pill">平滑待机</span>
-            <span id="waveMode" class="wave-pill">CALM</span>
+            <span id="waveMode" class="wave-pill" style="pointer-events:auto;cursor:pointer;" onclick="if(state?.counts?.waiting>0) setTaskFilter('waiting')" title="有待确认时点击直达筛选">CALM</span>
           </div>
         </div>
 
@@ -1435,8 +1569,17 @@
       <!-- Right Card: Scrollable Live Subtitles -->
       <section class="card">
         <div class="card-head">
-          <span class="card-kicker">实时输出字幕</span>
-          <span class="card-chip">LIVE · 可滚动</span>
+          <span class="card-kicker">实时输出字幕 <span id="feedPauseBadge" class="pause-pill hidden">⏸ 已暂停</span></span>
+          <div class="filter-pills">
+            <button id="ffAll" class="f-pill active" onclick="setFeedFilter('all')">全部</button>
+            <button id="ffTool" class="f-pill" onclick="setFeedFilter('tool')">命令</button>
+            <button id="ffReply" class="f-pill" onclick="setFeedFilter('reply')">回复</button>
+            <button id="ffWarn" class="f-pill" onclick="setFeedFilter('warn')">告警</button>
+          </div>
+        </div>
+        <div id="feedFocusBar" class="feed-focus-bar hidden">
+          <span id="feedFocusLabel" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">聚焦中</span>
+          <button onclick="clearSessionFocus()">返回全部</button>
         </div>
         <div id="feedStack" class="feed-stack scroll-area"></div>
       </section>
@@ -1480,13 +1623,17 @@
   </div>
 
   <script>
-    const APP_VERSION = '1.1.0';
+    const APP_VERSION = '1.2.0';
     const GITHUB_REPO = 'Luca-su02/ai-cockpit';
     let latestRelease = null;
     let state = null;
     let heroScope = localStorage.getItem('ai_hud_scope') || 'today';
     let currencyMode = localStorage.getItem('ai_hud_currency') || 'CNY';
     let activeDetailSession = null;
+    let focusedSessionId = null;
+    let feedFilter = 'all';
+    let feedPaused = false;
+    let pixelHitBoxes = [];
     const quotaWarnedAt = {};
     const USD_TO_CNY = 7.25;
     // Reference public API list rates ($ per 1M tokens: [input, cacheRead, output])
@@ -1886,6 +2033,54 @@
       soundEnabled = !!on;
       localStorage.setItem('ai_hud_sound', soundEnabled ? 'on' : 'off');
       document.getElementById('optSound').checked = soundEnabled;
+      const bm = document.getElementById('btnMute');
+      if (bm) {
+        bm.textContent = soundEnabled ? '🔔' : '🔕';
+        bm.title = soundEnabled ? '提示音已开启（点击静音）' : '已静音（点击恢复提示音）';
+      }
+    }
+
+    function fmtDuration(startMs) {
+      if (!startMs) return '';
+      const sec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+      if (sec < 60) return `0:${String(sec).padStart(2, '0')}`;
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      if (m < 60) return `${m}:${String(s).padStart(2, '0')}`;
+      const h = Math.floor(m / 60);
+      return `${h}h${m % 60}m`;
+    }
+
+    function toggleSessionFocus(id) {
+      focusedSessionId = (focusedSessionId === id) ? null : id;
+      if (state) {
+        renderSessions(state);
+        renderFeeds(state);
+      }
+    }
+
+    function clearSessionFocus() {
+      focusedSessionId = null;
+      if (state) {
+        renderSessions(state);
+        renderFeeds(state);
+      }
+    }
+
+    function setFeedFilter(f) {
+      feedFilter = f;
+      document.getElementById('ffAll').classList.toggle('active', f === 'all');
+      document.getElementById('ffTool').classList.toggle('active', f === 'tool');
+      document.getElementById('ffReply').classList.toggle('active', f === 'reply');
+      document.getElementById('ffWarn').classList.toggle('active', f === 'warn');
+      if (state) renderFeeds(state);
+    }
+
+    function focusWaitingEngine() {
+      const waitList = (state?.sessions || []).filter((s) => s.status === 'waiting');
+      if (waitList.length > 0) {
+        focusEngine(waitList[0].engine);
+      }
     }
 
     function setScale(val) {
@@ -2052,24 +2247,60 @@
 
     setInterval(() => {
       document.getElementById('clock').textContent = new Date().toTimeString().slice(0, 8);
-    }, 500);
+      // Update live ticking timers on running/waiting task cards every second
+      document.querySelectorAll('.timer-tag[data-start]').forEach((el) => {
+        const st = Number(el.dataset.start);
+        if (st > 0) el.textContent = `⏱ ${fmtDuration(st)}`;
+      });
+    }, 1000);
+
+    const feedStackEl = document.getElementById('feedStack');
+    feedStackEl.addEventListener('mouseenter', () => {
+      feedPaused = true;
+      document.getElementById('feedPauseBadge').classList.remove('hidden');
+    });
+    feedStackEl.addEventListener('mouseleave', () => {
+      feedPaused = false;
+      document.getElementById('feedPauseBadge').classList.add('hidden');
+      if (state) renderFeeds(state);
+    });
+
+    function sortSessionsSmart(list) {
+      const prio = { waiting: 0, working: 1, done: 2, idle: 3 };
+      return [...list].sort((a, b) => {
+        const pa = prio[a.status] ?? 3;
+        const pb = prio[b.status] ?? 3;
+        if (pa !== pb) return pa - pb;
+        return (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
+      });
+    }
 
     function renderSessions(data) {
-      const all = data.sessions || [];
+      const all = sortSessionsSmart(data.sessions || []);
       const filtered = taskFilter === 'waiting'
         ? all.filter((s) => s.status === 'waiting')
         : taskFilter === 'working'
           ? all.filter((s) => s.status === 'working' || s.status === 'waiting')
           : all;
 
+      const now = Date.now();
       const el = document.getElementById('sessStack');
       const prevScroll = el.scrollTop;
-      el.innerHTML = filtered.map((s) => `
-        <div class="sess-card is-${s.status}" onclick="openDetail('${esc(s.id)}')">
+      el.innerHTML = filtered.map((s) => {
+        const isStale = s.status === 'idle' && (now - (s.lastActivityAt || 0)) > 3600_000;
+        const isFocused = focusedSessionId === s.id;
+        const showTimer = (s.status === 'working' || s.status === 'waiting') && s.turnStartedAt;
+        const projHtml = s.project ? `<span class="proj-tag" title="${esc(s.project)}">${esc(s.project)}</span>` : '';
+        const timerHtml = showTimer ? `<span>·</span><span class="timer-tag" data-start="${s.turnStartedAt}">⏱ ${fmtDuration(s.turnStartedAt)}</span>` : '';
+        return `
+        <div class="sess-card is-${s.status} ${isStale ? 'is-stale' : ''} ${isFocused ? 'is-focused' : ''}" onclick="toggleSessionFocus('${esc(s.id)}')" title="点击在右侧聚焦该任务的实时字幕">
           <div class="sess-main">
             <div class="eng-icon ${s.engine}">${ICONS[s.engine] || ''}</div>
             <div class="sess-body">
-              <div class="sess-title">${esc(s.title)}</div>
+              <div class="sess-title-row">
+                <div class="sess-title">${esc(s.title)}</div>
+                ${projHtml}
+              </div>
               <div class="sess-action">${esc(s.lastAction || '就绪')}</div>
               <div class="sess-sub">
                 <span>${esc(s.engineLabel)}</span>
@@ -2077,16 +2308,71 @@
                 <span>${esc(s.model)}</span>
                 <span>·</span>
                 <span>${fmtAgo(s.lastActivityAt)}</span>
+                ${timerHtml}
               </div>
             </div>
           </div>
           <div class="sess-right">
             <span class="state-tag ${s.status}">${statusZh(s.status)}</span>
+            <button class="jump-btn" title="查看任务详情" onclick="event.stopPropagation();openDetail('${esc(s.id)}')">⋯</button>
             <button class="jump-btn" title="切到 ${esc(s.engineLabel)} 窗口" onclick="focusEngine('${esc(s.engine)}', event)">↗</button>
           </div>
         </div>
-      `).join('') || `<div class="sess-card"><div class="sess-title" style="color:var(--ink-3)">暂无符合条件的会话</div></div>`;
+      `;
+      }).join('') || `<div class="sess-card"><div class="sess-title" style="color:var(--ink-3)">暂无符合条件的会话</div></div>`;
       el.scrollTop = prevScroll;
+    }
+
+    function renderFeeds(data) {
+      const focusBar = document.getElementById('feedFocusBar');
+      const focusLabel = document.getElementById('feedFocusLabel');
+      let list = data.feed || [];
+
+      if (focusedSessionId) {
+        const s = (data.sessions || []).find((x) => x.id === focusedSessionId);
+        if (s) {
+          focusBar.classList.remove('hidden');
+          focusLabel.textContent = `👁 聚焦：${s.engineLabel} · ${s.title}`;
+          list = list.filter((f) => f.sessionId === focusedSessionId);
+        } else {
+          focusedSessionId = null;
+          focusBar.classList.add('hidden');
+        }
+      } else {
+        focusBar.classList.add('hidden');
+      }
+
+      if (feedFilter !== 'all') {
+        list = list.filter((f) => {
+          const k = f.kind || 'reply';
+          if (feedFilter === 'warn') return k === 'warn' || String(f.text || '').includes('⚠️');
+          if (feedFilter === 'tool') return k === 'tool';
+          return k === 'reply' || k === 'think';
+        });
+      }
+
+      const buildFeed = (arr) => arr.map((f) => {
+        const k = (f.kind === 'warn' || String(f.text || '').includes('⚠️')) ? 'warn' : (f.kind === 'tool' ? 'tool' : 'reply');
+        return `
+        <div class="feed-row k-${k}" onclick="this.classList.toggle('expanded')" title="点击展开/收起完整内容">
+          <span class="feed-tag ${f.engine}">${engShort(f.engine)}</span>
+          <span class="feed-time">${fmtTime(f.ts)}</span>
+          <span class="feed-msg">${esc(f.text)}</span>
+        </div>
+      `;
+      }).join('') || `<div class="feed-row"><span class="feed-msg" style="color:var(--ink-3)">暂无匹配的实时字幕</span></div>`;
+
+      if (!feedPaused) {
+        const fs1 = document.getElementById('feedStack');
+        const s1 = fs1.scrollTop;
+        fs1.innerHTML = buildFeed(list.slice(0, 40));
+        fs1.scrollTop = s1;
+      }
+
+      const fs2 = document.getElementById('pxFeedStack');
+      const s2 = fs2.scrollTop;
+      fs2.innerHTML = buildFeed((data.feed || []).slice(0, 20));
+      fs2.scrollTop = s2;
     }
 
     function render(data) {
@@ -2155,8 +2441,20 @@
 
       renderSessions(data);
 
-      // Pixel desks (up to 4!)
-      const top4 = (data.sessions || []).slice(0, 4);
+      // Persistent Attention Capsule while waiting > 0
+      const waitingList = (data.sessions || []).filter((s) => s.status === 'waiting');
+      const attnEl = document.getElementById('attnIsland');
+      if (waitingList.length > 0) {
+        const first = waitingList[0];
+        const more = waitingList.length > 1 ? ` 等 ${waitingList.length} 项` : '';
+        document.getElementById('attnText').textContent = `${first.engineLabel} · ${first.title.slice(0, 18)}${more} 等你确认 · 点击直达 ↗`;
+        attnEl.classList.add('show');
+      } else {
+        attnEl.classList.remove('show');
+      }
+
+      // Pixel desks (up to 4, prioritized by waiting/working!)
+      const top4 = sortSessionsSmart(data.sessions || []).slice(0, 4);
       const deskList = top4.length ? top4 : [
         { engine: 'antigravity', title: 'Antigravity', status: 'idle' },
         { engine: 'codex', title: 'Codex', status: 'idle' },
@@ -2164,30 +2462,13 @@
         { engine: 'grok', title: 'Grok Build', status: 'idle' }
       ];
       document.getElementById('deskBadges').innerHTML = deskList.map((s) => `
-        <div class="desk-pill">
+        <div class="desk-pill" onclick="focusEngine('${esc(s.engine)}')" title="点击切回 ${esc(s.engineLabel || s.engine)} 窗口">
           <span class="dot ${s.status}"></span>
           <span class="desk-pill-title">${esc(s.title)}</span>
         </div>
       `).join('');
 
-      // Scrollable Live Subtitles (up to 25!)
-      const buildFeed = (arr) => arr.map((f) => `
-        <div class="feed-row">
-          <span class="feed-tag ${f.engine}">${engShort(f.engine)}</span>
-          <span class="feed-time">${fmtTime(f.ts)}</span>
-          <span class="feed-msg">${esc(f.text)}</span>
-        </div>
-      `).join('');
-
-      const fs1 = document.getElementById('feedStack');
-      const s1 = fs1.scrollTop;
-      fs1.innerHTML = buildFeed((data.feed || []).slice(0, 25));
-      fs1.scrollTop = s1;
-
-      const fs2 = document.getElementById('pxFeedStack');
-      const s2 = fs2.scrollTop;
-      fs2.innerHTML = buildFeed((data.feed || []).slice(0, 20));
-      fs2.scrollTop = s2;
+      renderFeeds(data);
 
       for (const a of (data.alerts || [])) {
         if (!seenAlerts.has(a.id)) {
@@ -2362,17 +2643,18 @@
         r(winX + winW * 0.33, winY, 3, winH, isCyber ? '#00f0ff44' : (isNight ? '#2c3757' : '#ffffff'));
         r(winX + winW * 0.66, winY, 3, winH, isCyber ? '#00f0ff44' : (isNight ? '#2c3757' : '#ffffff'));
 
-        // Desks (up to 4!)
-        const desks = (state?.sessions || []).slice(0, 4);
+        // Desks (up to 4, prioritized!)
+        const desks = sortSessionsSmart(state?.sessions || []).slice(0, 4);
         const fallback = [
-          { engine: 'antigravity', status: 'idle' },
-          { engine: 'codex', status: 'idle' },
-          { engine: 'claude', status: 'idle' },
-          { engine: 'grok', status: 'idle' }
+          { engine: 'antigravity', status: 'idle', lastAction: '待机' },
+          { engine: 'codex', status: 'idle', lastAction: '待机' },
+          { engine: 'claude', status: 'idle', lastAction: '待机' },
+          { engine: 'grok', status: 'idle', lastAction: '待机' }
         ];
         const list = desks.length ? desks : fallback;
         const slotW = (w * 0.86) / Math.max(1, list.length);
         const startX = w * 0.07;
+        pixelHitBoxes = [];
 
         const hoodieMap = {
           antigravity: ['#5856d6', '#8482ff'],
@@ -2425,22 +2707,47 @@
             r(cx - S * 1.6, deskY - S * 2.5, S * 3.2, S * 0.65, '#00ff9d');
           }
 
-          // Floating indicator
-          if (isW) {
-            const fy = charY - S * 7 - ((pxTick + idx * 11) % 18) * 0.3;
-            r(cx - S * 1.8, fy, S, S, isCyber ? '#00f0ff' : '#007aff');
-            r(cx + S * 1.0, fy - S * 0.9, S, S, isCyber ? '#ff2a85' : '#5856d6');
-          } else if (isWait) {
-            const by = charY - S * 7.8 + Math.sin(pxTick * 0.25) * S * 0.7;
-            r(cx - S * 1.6, by, S * 3.2, S * 3, '#ffb800');
-          } else if (isDone) {
-            const by = charY - S * 7.4;
-            r(cx - S * 1.6, by, S * 3.2, S * 2.6, '#00ff9d');
+          // Record clickable hit box for this desk
+          pixelHitBoxes.push({ x: cx - S * 8, y: charY - S * 10, w: S * 16, h: S * 20, engine: sess.engine });
+
+          // Floating speech bubble with live keyword
+          const bubbleText = isWait ? '⚠️ 等确认' : isDone ? '✅ 已完成' : isW
+            ? (String(sess.lastAction || '编码中').replace(/^⚠️\s*/, '').slice(0, 10))
+            : '';
+          if (bubbleText) {
+            const by = charY - S * 8.2 + (isWait ? Math.sin(pxTick * 0.25) * S * 0.6 : 0);
+            pCtx.font = `700 ${Math.max(9, Math.round(S * 2.1))}px -apple-system, "PingFang SC", sans-serif`;
+            const tw = pCtx.measureText(bubbleText).width;
+            const bw = tw + 12;
+            const bh = Math.max(16, S * 3.4);
+            const bx = Math.round(cx - bw / 2);
+            const bTop = Math.round(by - bh / 2);
+            pCtx.fillStyle = isWait ? '#ffb800' : isDone ? '#1db954' : (isCyber ? 'rgba(6,16,36,0.92)' : 'rgba(255,255,255,0.92)');
+            pCtx.fillRect(bx, bTop, bw, bh);
+            pCtx.strokeStyle = isWait ? '#b45309' : isDone ? '#0b6b3a' : (isCyber ? '#00f0ff' : 'rgba(0,122,255,0.45)');
+            pCtx.lineWidth = 1;
+            pCtx.strokeRect(bx + 0.5, bTop + 0.5, bw - 1, bh - 1);
+            pCtx.fillStyle = (isWait || isDone) ? '#0b1020' : (isCyber ? '#00f0ff' : '#111827');
+            pCtx.textAlign = 'center';
+            pCtx.textBaseline = 'middle';
+            pCtx.fillText(bubbleText, cx, bTop + bh / 2 + 0.5);
           }
         });
       }
       requestAnimationFrame(drawPixelStudio);
     }
+
+    pixelCanvas.addEventListener('click', (ev) => {
+      const rect = pixelCanvas.getBoundingClientRect();
+      const x = ev.clientX - rect.left;
+      const y = ev.clientY - rect.top;
+      for (const box of pixelHitBoxes) {
+        if (x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h) {
+          focusEngine(box.engine);
+          return;
+        }
+      }
+    });
 
     window.addEventListener('resize', () => { resizeWave(); resizePixel(); });
     resizeWave();

@@ -228,6 +228,24 @@ func strVal(v any) string {
 	return ""
 }
 
+func projectFromPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimRight(s, `/\`)
+	if s == "" {
+		return ""
+	}
+	// handle both / and \ regardless of host OS
+	idx := strings.LastIndexAny(s, `/\`)
+	base := s
+	if idx >= 0 && idx+1 < len(s) {
+		base = s[idx+1:]
+	}
+	if base == "" || base == "~" {
+		return ""
+	}
+	return cleanText(base, 18)
+}
+
 type fileRec struct {
 	path    string
 	mtimeMs int64
@@ -1092,6 +1110,9 @@ func (c *Collector) collectAntigravity() engineResult {
 		title := "Antigravity " + it.id[:min(6, len(it.id))]
 		model := "Gemini"
 		lastMs := it.mtimeMs
+		turnStartedAt := it.mtimeMs
+		project := ""
+		agySid := "agy-" + it.id
 		lastAction := "就绪"
 		explicit := ""
 		pendingWait := false
@@ -1107,6 +1128,11 @@ func (c *Collector) collectAntigravity() engineResult {
 			}
 			if m := strVal(e["model"]); m != "" {
 				model = m
+			}
+			if project == "" {
+				if cwd := strVal(e["cwd"]); cwd != "" {
+					project = projectFromPath(cwd)
+				}
 			}
 			inp := intVal(e["input_tokens"])
 			cache := intVal(e["cache_read_tokens"])
@@ -1133,6 +1159,7 @@ func (c *Collector) collectAntigravity() engineResult {
 				pendingWait = false
 				agyDone = false
 				turnOpen = true
+				turnStartedAt = ts
 				activeBgTasks = 0
 				if ct := cleanText(strVal(e["content"]), 36); ct != "" {
 					title = ct
@@ -1192,11 +1219,11 @@ func (c *Collector) collectAntigravity() engineResult {
 				if raw == "" {
 					raw = strVal(e["thinking"])
 				}
-				if ct := cleanText(raw, 96); ct != "" {
+				if ct := cleanText(raw, 160); ct != "" {
 					if !pendingWait {
 						lastAction = ct
 					}
-					res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "kind": "reply", "text": ct})
+					res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "sessionId": agySid, "kind": "reply", "text": ct})
 				}
 			case tp == "GENERIC":
 				gTxt := strings.ToLower(strVal(e["content"]))
@@ -1224,9 +1251,9 @@ func (c *Collector) collectAntigravity() engineResult {
 					if raw == "" {
 						raw = strVal(e["content"])
 					}
-					if ct := cleanText(raw, 90); ct != "" {
+					if ct := cleanText(raw, 140); ct != "" {
 						lastAction = "⌘ " + ct
-						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "kind": "tool", "text": lastAction})
+						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "antigravity", "sessionId": agySid, "kind": "tool", "text": lastAction})
 					}
 				}
 			case strings.Contains(strings.ToUpper(tp), "ASK"):
@@ -1247,9 +1274,9 @@ func (c *Collector) collectAntigravity() engineResult {
 			explicit = "working"
 		}
 		res.sessions = append(res.sessions, map[string]any{
-			"id": "agy-" + it.id, "engine": "antigravity", "engineLabel": "Antigravity",
-			"title": title, "model": model, "status": inferStatus(lastMs, explicit),
-			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+			"id": agySid, "engine": "antigravity", "engineLabel": "Antigravity",
+			"title": title, "project": project, "model": model, "status": inferStatus(lastMs, explicit),
+			"lastActivityAt": lastMs, "turnStartedAt": turnStartedAt, "tokens": sessTok, "lastAction": lastAction,
 		})
 	}
 	weekCutoff := startOfWeekMs()
@@ -1314,8 +1341,12 @@ func (c *Collector) collectCodex() engineResult {
 		}
 		isSubagent := false
 		parentThreadId := ""
+		project := ""
 		if meta := readFirstJSONLine(f.path); strVal(meta["type"]) == "session_meta" {
 			if mp, ok := meta["payload"].(map[string]any); ok {
+				if cwd := strVal(mp["cwd"]); cwd != "" {
+					project = projectFromPath(cwd)
+				}
 				if pt := strVal(mp["parent_thread_id"]); pt != "" {
 					isSubagent = true
 					parentThreadId = pt
@@ -1355,6 +1386,8 @@ func (c *Collector) collectCodex() engineResult {
 		}
 		model := "Codex"
 		var lastMs int64 = 0
+		var turnStartedAt int64 = 0
+		codexSid := "codex-" + threadId
 		lastAction := "运行中"
 		sessTok := 0
 		pendingWait := false
@@ -1417,6 +1450,7 @@ func (c *Collector) collectCodex() engineResult {
 				} else if pt == "task_started" || pt == "item_completed" {
 					if pt == "task_started" {
 						pendingWait = false
+						turnStartedAt = ts
 					}
 					taskDone = false
 					turnOpen = true
@@ -1457,7 +1491,7 @@ func (c *Collector) collectCodex() engineResult {
 					if strings.Contains(lowerNm, "user_input") || strings.Contains(lowerNm, "ask_user") {
 						pendingWait = true
 						lastAction = "⚠️ 等待你选择/确认"
-						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "tool", "text": lastAction})
+						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "sessionId": codexSid, "kind": "warn", "text": lastAction})
 					} else if lowerNm == "sleep" || lowerNm == "wait" {
 						// keep pendingWait intact while Codex sleeps
 					} else {
@@ -1467,7 +1501,7 @@ func (c *Collector) collectCodex() engineResult {
 							inp = p["arguments"]
 						}
 						lastAction = formatTool(nm, inp)
-						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "tool", "text": lastAction})
+						res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "sessionId": codexSid, "kind": "tool", "text": lastAction})
 					}
 				} else if pt == "custom_tool_call_output" || pt == "function_call_output" || pt == "reasoning" {
 					taskDone = false
@@ -1487,11 +1521,11 @@ func (c *Collector) collectCodex() engineResult {
 									sb.WriteByte(' ')
 								}
 							}
-							if ct := cleanText(sb.String(), 96); ct != "" {
+							if ct := cleanText(sb.String(), 160); ct != "" {
 								if !pendingWait {
 									lastAction = ct
 								}
-								res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "kind": "reply", "text": ct})
+								res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "codex", "sessionId": codexSid, "kind": "reply", "text": ct})
 							}
 						}
 					}
@@ -1531,10 +1565,13 @@ func (c *Collector) collectCodex() engineResult {
 		}
 		seenThread[threadId] = true
 
+		if turnStartedAt == 0 {
+			turnStartedAt = lastMs
+		}
 		res.sessions = append(res.sessions, map[string]any{
-			"id": "codex-" + threadId, "engine": "codex", "engineLabel": "Codex",
-			"title": cleanText(title, 36), "model": model, "status": inferStatus(lastMs, codexExplicit),
-			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+			"id": codexSid, "engine": "codex", "engineLabel": "Codex",
+			"title": cleanText(title, 36), "project": project, "model": model, "status": inferStatus(lastMs, codexExplicit),
+			"lastActivityAt": lastMs, "turnStartedAt": turnStartedAt, "tokens": sessTok, "lastAction": lastAction,
 		})
 	}
 	if len(activeChildParents) > 0 {
@@ -1593,6 +1630,9 @@ func (c *Collector) collectClaude() engineResult {
 			continue
 		}
 		id := strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
+		claudeSid := "claude-" + id
+		project := ""
+		turnStartedAt := f.mtimeMs
 		title := "Claude " + id[:min(6, len(id))]
 		model := "Claude"
 		lastMs := f.mtimeMs
@@ -1608,12 +1648,18 @@ func (c *Collector) collectClaude() engineResult {
 			if ts > lastMs {
 				lastMs = ts
 			}
+			if project == "" {
+				if cwd := strVal(e["cwd"]); cwd != "" {
+					project = projectFromPath(cwd)
+				}
+			}
 			tp := strVal(e["type"])
 			if tp == "user" {
 				pendingWait = false
 				pendingTool = false
 				pendingSubagent = false
 				claudeDone = false
+				turnStartedAt = ts
 				if msg, ok := e["message"].(map[string]any); ok {
 					var raw string
 					if s, ok := msg["content"].(string); ok {
@@ -1677,11 +1723,11 @@ func (c *Collector) collectClaude() engineResult {
 								hasSub = true
 							}
 							lastAction = formatTool(strVal(b["name"]), b["input"])
-							res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "kind": "tool", "text": lastAction})
+							res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "sessionId": claudeSid, "kind": "tool", "text": lastAction})
 						} else if bt == "text" {
-							if ct := cleanText(strVal(b["text"]), 96); ct != "" {
+							if ct := cleanText(strVal(b["text"]), 160); ct != "" {
 								lastAction = ct
-								res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "kind": "reply", "text": ct})
+								res.feed = append(res.feed, map[string]any{"ts": ts, "engine": "claude", "sessionId": claudeSid, "kind": "reply", "text": ct})
 							}
 						}
 					}
@@ -1738,9 +1784,9 @@ func (c *Collector) collectClaude() engineResult {
 		}
 
 		res.sessions = append(res.sessions, map[string]any{
-			"id": "claude-" + id, "engine": "claude", "engineLabel": "Claude",
-			"title": title, "model": model, "status": inferStatus(lastMs, claudeExplicit),
-			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+			"id": claudeSid, "engine": "claude", "engineLabel": "Claude",
+			"title": title, "project": project, "model": model, "status": inferStatus(lastMs, claudeExplicit),
+			"lastActivityAt": lastMs, "turnStartedAt": turnStartedAt, "tokens": sessTok, "lastAction": lastAction,
 		})
 	}
 	weekCutoff := startOfWeekMs()
@@ -1771,6 +1817,8 @@ func (c *Collector) collectGrok() engineResult {
 			continue
 		}
 		id := strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
+		grokSid := "grok-" + id
+		grokProj := projectFromPath(strings.ReplaceAll(filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(f.path)))), "-", "/"))
 		title := "Grok " + id[:min(6, len(id))]
 		lastMs := f.mtimeMs
 		lastAction := "就绪"
@@ -1806,12 +1854,12 @@ func (c *Collector) collectGrok() engineResult {
 					bt := strVal(b["type"])
 					if bt == "tool_use" {
 						lastAction = formatTool(strVal(b["name"]), b["input"])
-						res.feed = append(res.feed, map[string]any{"ts": lastMs, "engine": "grok", "kind": "tool", "text": lastAction})
+						res.feed = append(res.feed, map[string]any{"ts": lastMs, "engine": "grok", "sessionId": grokSid, "kind": "tool", "text": lastAction})
 					} else if bt == "text" {
 						txt := strVal(b["text"])
-						if ct := cleanText(txt, 96); ct != "" {
+						if ct := cleanText(txt, 160); ct != "" {
 							lastAction = ct
-							res.feed = append(res.feed, map[string]any{"ts": lastMs, "engine": "grok", "kind": "reply", "text": ct})
+							res.feed = append(res.feed, map[string]any{"ts": lastMs, "engine": "grok", "sessionId": grokSid, "kind": "reply", "text": ct})
 						}
 						est := len(txt) / 3
 						sessTok += est
@@ -1864,9 +1912,9 @@ func (c *Collector) collectGrok() engineResult {
 		}
 
 		res.sessions = append(res.sessions, map[string]any{
-			"id": "grok-" + id, "engine": "grok", "engineLabel": "Grok Build",
-			"title": title, "model": "Grok", "status": inferStatus(lastMs, grokExplicit),
-			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+			"id": grokSid, "engine": "grok", "engineLabel": "Grok Build",
+			"title": title, "project": grokProj, "model": "Grok", "status": inferStatus(lastMs, grokExplicit),
+			"lastActivityAt": lastMs, "turnStartedAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
 		})
 	}
 	monthCutoff := startOfMonthMs()
@@ -1984,11 +2032,16 @@ func (c *Collector) collectDeepSeek() engineResult {
 			lastAction = fmt.Sprintf("执行中 · 第 %d 轮", max(1, turns))
 		}
 
-		res.feed = append(res.feed, map[string]any{"ts": lastMs, "engine": "deepseek", "kind": "reply", "text": title + " · " + lastAction})
+		dshSid := "dsh-" + id
+		dshKind := "reply"
+		if hasActiveQ {
+			dshKind = "warn"
+		}
+		res.feed = append(res.feed, map[string]any{"ts": lastMs, "engine": "deepseek", "sessionId": dshSid, "kind": dshKind, "text": title + " · " + lastAction})
 		res.sessions = append(res.sessions, map[string]any{
-			"id": "dsh-" + id, "engine": "deepseek", "engineLabel": "DeepSeek",
-			"title": title, "model": model, "status": inferStatus(lastMs, explicit),
-			"lastActivityAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
+			"id": dshSid, "engine": "deepseek", "engineLabel": "DeepSeek",
+			"title": title, "project": "", "model": model, "status": inferStatus(lastMs, explicit),
+			"lastActivityAt": lastMs, "turnStartedAt": lastMs, "tokens": sessTok, "lastAction": lastAction,
 		})
 	}
 	return res
@@ -2033,8 +2086,8 @@ func (c *Collector) buildSnapshot() []byte {
 	sort.Slice(allFeed, func(i, j int) bool {
 		return allFeed[i]["ts"].(int64) > allFeed[j]["ts"].(int64)
 	})
-	if len(allFeed) > 30 {
-		allFeed = allFeed[:30]
+	if len(allFeed) > 80 {
+		allFeed = allFeed[:80]
 	}
 
 	totalToday := agy.tokens["total"] + cdx.tokens["total"] + cld.tokens["total"] + grk.tokens["total"] + dsh.tokens["total"]
