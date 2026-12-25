@@ -352,6 +352,87 @@ type Collector struct {
 }
 
 func parseFlexibleQuota(obj map[string]any) map[string]any {
+	// 1. Official Antigravity CLI v1.6+ schema: command.data.groups[].buckets[].remaining_fraction
+	if cmd, ok := obj["command"].(map[string]any); ok {
+		if data, ok := cmd["data"].(map[string]any); ok {
+			if groups, ok := data["groups"].([]any); ok && len(groups) > 0 {
+				var target map[string]any
+				for _, gi := range groups {
+					if g, ok := gi.(map[string]any); ok {
+						if target == nil {
+							target = g
+						}
+						if strings.Contains(strings.ToLower(strVal(g["name"])), "gemini") {
+							target = g
+							break
+						}
+					}
+				}
+				if target != nil {
+					if buckets, ok := target["buckets"].([]any); ok {
+						var wk, sh, firstB map[string]any
+						for _, bi := range buckets {
+							if b, ok := bi.(map[string]any); ok {
+								if firstB == nil {
+									firstB = b
+								}
+								w := strings.ToLower(strVal(b["window"]))
+								if strings.Contains(w, "week") {
+									wk = b
+								} else if strings.Contains(w, "5h") {
+									sh = b
+								}
+							}
+						}
+						mainB := wk
+						if mainB == nil {
+							mainB = sh
+						}
+						if mainB == nil {
+							mainB = firstB
+						}
+						if mainB != nil {
+							if remFrac, ok := mainB["remaining_fraction"].(float64); ok {
+								usedPct := (1.0 - remFrac) * 100.0
+								if usedPct < 0 {
+									usedPct = 0
+								}
+								if usedPct > 100 {
+									usedPct = 100
+								}
+								out := map[string]any{
+									"usedPercent":  usedPct,
+									"limitReached": usedPct >= 100.0,
+									"source":       "live",
+								}
+								if ms := parseTsMs(mainB["reset_time"], 0); ms > 0 {
+									out["resetsAt"] = ms
+								}
+								if wk != nil && sh != nil {
+									if sRem, ok := sh["remaining_fraction"].(float64); ok {
+										sp := (1.0 - sRem) * 100.0
+										if sp < 0 {
+											sp = 0
+										}
+										if sp > 100 {
+											sp = 100
+										}
+										out["shortUsedPercent"] = sp
+										out["shortWindowHours"] = 5
+										if ms := parseTsMs(sh["reset_time"], 0); ms > 0 {
+											out["shortResetsAt"] = ms
+										}
+									}
+								}
+								return out
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	root := obj
 	if rl, ok := obj["rate_limit"].(map[string]any); ok {
 		root = rl

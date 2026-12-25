@@ -564,6 +564,40 @@ final class TelemetryCollector {
     }
 
     private func parseFlexibleQuota(_ obj: [String: Any]) -> [String: Any]? {
+        // 1. Official Antigravity CLI v1.6+ schema: command.data.groups[].buckets[].remaining_fraction
+        if let cmd = obj["command"] as? [String: Any],
+           let data = cmd["data"] as? [String: Any],
+           let groups = data["groups"] as? [[String: Any]], !groups.isEmpty {
+            // Prefer Gemini Models group (or first group with buckets)
+            let target = groups.first(where: { (($0["name"] as? String) ?? "").lowercased().contains("gemini") }) ?? groups[0]
+            if let buckets = target["buckets"] as? [[String: Any]] {
+                let wk = buckets.first(where: { (($0["window"] as? String) ?? "").lowercased().contains("week") })
+                let sh = buckets.first(where: { (($0["window"] as? String) ?? "").lowercased().contains("5h") })
+                if let mainB = wk ?? sh ?? buckets.first,
+                   let remFrac = (mainB["remaining_fraction"] as? NSNumber)?.doubleValue {
+                    let usedPct = max(0.0, min(100.0, (1.0 - remFrac) * 100.0))
+                    var out: [String: Any] = [
+                        "usedPercent": usedPct,
+                        "limitReached": usedPct >= 100.0,
+                        "source": "live"
+                    ]
+                    if let rt = mainB["reset_time"] {
+                        let ms = parseTsMs(rt, fallback: 0)
+                        if ms > 0 { out["resetsAt"] = ms }
+                    }
+                    if wk != nil, let s = sh, let sRem = (s["remaining_fraction"] as? NSNumber)?.doubleValue {
+                        out["shortUsedPercent"] = max(0.0, min(100.0, (1.0 - sRem) * 100.0))
+                        out["shortWindowHours"] = 5
+                        if let srt = s["reset_time"] {
+                            let ms = parseTsMs(srt, fallback: 0)
+                            if ms > 0 { out["shortResetsAt"] = ms }
+                        }
+                    }
+                    return out
+                }
+            }
+        }
+
         let root = (obj["rate_limit"] as? [String: Any]) ?? (obj["usage"] as? [String: Any]) ?? obj
         let wk = (root["seven_day"] as? [String: Any]) ?? (root["secondary_window"] as? [String: Any]) ?? (root["weekly"] as? [String: Any])
         let sh = (root["five_hour"] as? [String: Any]) ?? (root["primary_window"] as? [String: Any]) ?? (root["short"] as? [String: Any])
