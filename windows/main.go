@@ -599,7 +599,7 @@ func (c *Collector) maybeRefreshAgyQuota() {
 		if err != nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		if out, err := exec.CommandContext(ctx, agyBin, "usage", "--json").Output(); err == nil {
 			var body map[string]any
@@ -613,7 +613,7 @@ func (c *Collector) maybeRefreshAgyQuota() {
 			}
 		}
 		// Fallback: Orca-style `agy -p /usage` text parsing
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel2()
 		if out2, err := exec.CommandContext(ctx2, agyBin, "-p", "/usage").Output(); err == nil {
 			txt := string(out2)

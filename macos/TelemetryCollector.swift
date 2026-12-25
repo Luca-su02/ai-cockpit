@@ -531,10 +531,10 @@ final class TelemetryCollector {
                 let pipe = Pipe()
                 proc.standardOutput = pipe
                 proc.standardError = Pipe()
-                do { try proc.run() } catch { return nil }
                 let sem = DispatchSemaphore(value: 0)
                 proc.terminationHandler = { _ in sem.signal() }
-                if sem.wait(timeout: DispatchTime.now() + .seconds(6)) == .timedOut {
+                do { try proc.run() } catch { return nil }
+                if sem.wait(timeout: DispatchTime.now() + .seconds(20)) == .timedOut {
                     proc.terminate()
                     return nil
                 }
